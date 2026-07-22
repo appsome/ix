@@ -217,3 +217,92 @@ func TestInProcessBroker_CloseClosesSubscribers(t *testing.T) {
 		t.Errorf("Publish after Close returned %v, want nil", err)
 	}
 }
+
+// TestInProcessBroker_PublishDuringUnsubscribeDoesNotRace: a publish that
+// overlaps a subscriber's cancellation. deliver used to send on a snapshot
+// of the subscribers taken under the lock and then released, while
+// unsubscribe closed the channel under the lock: the send and the close
+// raced, and a send that lost reached a closed channel. The sends run under
+// the read lock now. Run with -race; the publisher must never panic.
+func TestInProcessBroker_PublishDuringUnsubscribeDoesNotRace(t *testing.T) {
+	t.Parallel()
+
+	b := NewInProcessBroker()
+	defer b.Close()
+
+	const subscribers = 32
+	var cancels []context.CancelFunc
+	for i := 0; i < subscribers; i++ {
+		ctx, cancel := context.WithCancel(context.Background())
+		cancels = append(cancels, cancel)
+		if _, err := b.Subscribe(ctx, topicA); err != nil {
+			t.Fatalf("Subscribe[%d]: %v", i, err)
+		}
+	}
+
+	stop := make(chan struct{})
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		payload := []byte(`{"id":1}`)
+		for {
+			select {
+			case <-stop:
+				return
+			default:
+				if err := b.Publish(context.Background(), topicA, payload); err != nil {
+					t.Errorf("Publish: %v", err)
+					return
+				}
+			}
+		}
+	}()
+
+	// Cancel every subscription while the publisher runs flat out.
+	for _, cancel := range cancels {
+		cancel()
+		time.Sleep(time.Millisecond)
+	}
+	// unsubscribe runs on the subscription's own goroutine after the
+	// cancel; let it reach every channel before the publisher stops.
+	time.Sleep(20 * time.Millisecond)
+	close(stop)
+	wg.Wait()
+
+	b.mu.RLock()
+	defer b.mu.RUnlock()
+	if n := len(b.subscribers[topicA]); n != 0 {
+		t.Errorf("%d subscribers left after every cancellation", n)
+	}
+}
+
+// TestInProcessBroker_CloseDuringPublishDoesNotRace: Close closes every
+// channel under the lock; a publish overlapping it must not reach a closed
+// channel either.
+func TestInProcessBroker_CloseDuringPublishDoesNotRace(t *testing.T) {
+	t.Parallel()
+
+	b := NewInProcessBroker()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	for i := 0; i < 8; i++ {
+		if _, err := b.Subscribe(ctx, topicA); err != nil {
+			t.Fatalf("Subscribe[%d]: %v", i, err)
+		}
+	}
+
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for i := 0; i < 10000; i++ {
+			_ = b.Publish(context.Background(), topicA, []byte("x"))
+		}
+	}()
+	time.Sleep(time.Millisecond)
+	if err := b.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	wg.Wait()
+}

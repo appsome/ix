@@ -79,22 +79,22 @@ func (b *InProcessBroker) Publish(ctx context.Context, topic string, payload []b
 // deliver hands payload to every local subscriber on topic: Publish's fan-out,
 // and the path a payload from Redis or Postgres takes, which is counted as
 // received rather than published.
+//
+// The sends run under the read lock. unsubscribe and Close close a
+// subscriber's channel under the write lock, so a send never meets a channel
+// that was closed meanwhile; until this the sends ran on a snapshot taken
+// under the lock and released, and a publish that overlapped a subscriber's
+// cancellation raced the close, which can panic the publisher. The sends are
+// non-blocking (the select's default drops the payload), so holding the lock
+// never waits on a slow subscriber, which is what the snapshot was for.
 func (b *InProcessBroker) deliver(topic string, payload []byte) {
+	b.mu.RLock()
+	defer b.mu.RUnlock()
 	if b.closed.Load() {
+		// Close emptied the map under the write lock; nothing to send to.
 		return
 	}
-	b.mu.RLock()
-	subs := b.subscribers[topic]
-	// Snapshot the subscriber set so we can release the read lock before
-	// pushing to channels — otherwise a slow consumer would hold every other
-	// publisher off the topic.
-	snap := make([]*subscriber, 0, len(subs))
-	for s := range subs {
-		snap = append(snap, s)
-	}
-	b.mu.RUnlock()
-
-	for _, s := range snap {
+	for s := range b.subscribers[topic] {
 		select {
 		case s.ch <- payload:
 		default:
