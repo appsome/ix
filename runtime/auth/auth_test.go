@@ -118,3 +118,39 @@ func TestTokenCarriesItsActor(t *testing.T) {
 		t.Fatalf("a token from before the claim: %+v, %v", claims, err)
 	}
 }
+
+// A token scoped to one object carries the scope the project wrote and
+// reads it back; an ordinary access token leaves the claim out, and one
+// issued before the claim existed reads as unscoped.
+func TestTokenCarriesItsScope(t *testing.T) {
+	t.Parallel()
+	svc := NewTokenService("test-secret")
+
+	signed, _, err := svc.IssueAccessToken(Claims{UserID: 42, Email: "dana@example.com", Role: Role("GUEST"), Scope: "chargeorder:7"})
+	if err != nil {
+		t.Fatalf("IssueAccessToken: %v", err)
+	}
+	claims, err := svc.ValidateToken(signed)
+	if err != nil {
+		t.Fatalf("ValidateToken: %v", err)
+	}
+	if claims.UserID != 42 || claims.Scope != "chargeorder:7" {
+		t.Fatalf("the scope did not round-trip: %+v", claims)
+	}
+
+	plain, _, err := svc.IssueAccessToken(Claims{UserID: 42, Email: "dana@example.com", Role: RoleViewer})
+	if err != nil {
+		t.Fatalf("IssueAccessToken: %v", err)
+	}
+	payload, err := base64.RawURLEncoding.DecodeString(strings.Split(plain, ".")[1])
+	if err != nil {
+		t.Fatalf("decode the payload: %v", err)
+	}
+	if strings.Contains(string(payload), "scope") {
+		t.Fatalf("an ordinary token carries a scope: %s", payload)
+	}
+	claims, err = svc.ValidateToken(plain)
+	if err != nil || claims.Scope != "" {
+		t.Fatalf("an ordinary token reads as scoped: %+v, %v", claims, err)
+	}
+}

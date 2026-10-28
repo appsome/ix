@@ -50,6 +50,13 @@ const (
 // to end such sessions. It is omitted when zero, so a token without it, issued
 // before it existed, reads as no actor. It is not RFC 8693's "act" claim,
 // which is an object.
+//
+// Scope narrows a token to one object of the project's, in the project's own
+// vocabulary ("chargeorder:42"); it is empty on an ordinary access token. A
+// scoped token is never a session: the project decides what it reaches, and
+// its authz layer enforces it as a subject of its own rather than as the
+// user's grants. It is omitted when empty, so a token issued before it
+// existed reads as unscoped.
 type Claims struct {
 	UserID      int64  `json:"user_id"`
 	Email       string `json:"email"`
@@ -57,6 +64,7 @@ type Claims struct {
 	PartyID     string `json:"party_id,omitempty"`
 	CountryCode string `json:"country_code,omitempty"`
 	ActorID     int64  `json:"actor_id,omitempty"`
+	Scope       string `json:"scope,omitempty"`
 	jwt.RegisteredClaims
 }
 
