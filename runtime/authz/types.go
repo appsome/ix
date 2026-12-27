@@ -75,6 +75,10 @@ type Auditor interface {
 
 // AuditLogEntry is the structured record passed to an Auditor.
 type AuditLogEntry struct {
+	// UserID is the number in Subject when that is "user:<number>" or a plain
+	// number, nil otherwise.
+	//
+	// Deprecated: use Subject.
 	UserID     *int64
 	Username   string
 	Action     string
@@ -84,6 +88,11 @@ type AuditLogEntry struct {
 	UserAgent  string
 	Changes    map[string]any
 	Metadata   map[string]any
+	// Subject is who made the change: the value of WithActor, else the effective
+	// actor of the auth.Principal in the context, else empty.
+	Subject string
+	// Domain is the domain of the row that changed.
+	Domain string
 }
 
 const (

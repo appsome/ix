@@ -251,7 +251,7 @@ func (s *Service) AddPolicy(ctx context.Context, row PolicyRow) (bool, error) {
 		return false, fmt.Errorf("authz: add policy failed: %w", err)
 	}
 	if added {
-		s.audit(ctx, AuditActionPolicyAdded, EntityTypePolicy, policyEntityID(row), policyChanges(row))
+		s.audit(ctx, AuditActionPolicyAdded, EntityTypePolicy, policyEntityID(row), row.Domain, policyChanges(row))
 	}
 	return added, nil
 }
@@ -268,7 +268,7 @@ func (s *Service) RemovePolicy(ctx context.Context, row PolicyRow) (bool, error)
 		return false, fmt.Errorf("authz: remove policy failed: %w", err)
 	}
 	if removed {
-		s.audit(ctx, AuditActionPolicyRemoved, EntityTypePolicy, policyEntityID(row), policyChanges(row))
+		s.audit(ctx, AuditActionPolicyRemoved, EntityTypePolicy, policyEntityID(row), row.Domain, policyChanges(row))
 	}
 	return removed, nil
 }
@@ -283,7 +283,7 @@ func (s *Service) AddGroupingPolicy(ctx context.Context, row GroupingRow) (bool,
 		return false, fmt.Errorf("authz: add grouping policy failed: %w", err)
 	}
 	if added {
-		s.audit(ctx, AuditActionGroupingAdded, EntityTypeGrouping, groupingEntityID(row), groupingChanges(row))
+		s.audit(ctx, AuditActionGroupingAdded, EntityTypeGrouping, groupingEntityID(row), row.Domain, groupingChanges(row))
 	}
 	return added, nil
 }
@@ -298,7 +298,7 @@ func (s *Service) RemoveGroupingPolicy(ctx context.Context, row GroupingRow) (bo
 		return false, fmt.Errorf("authz: remove grouping policy failed: %w", err)
 	}
 	if removed {
-		s.audit(ctx, AuditActionGroupingRemoved, EntityTypeGrouping, groupingEntityID(row), groupingChanges(row))
+		s.audit(ctx, AuditActionGroupingRemoved, EntityTypeGrouping, groupingEntityID(row), row.Domain, groupingChanges(row))
 	}
 	return removed, nil
 }
@@ -393,15 +393,19 @@ func (s *Service) ListGroupingPolicies() ([]GroupingRow, error) {
 // audit records a policy mutation through the injected Auditor. No-op when no
 // auditor is wired. Audit errors are swallowed: a failed audit write must not
 // break a successful policy mutation.
-func (s *Service) audit(ctx context.Context, action, entityType, entityID string, changes map[string]any) {
+func (s *Service) audit(ctx context.Context, action, entityType, entityID string, domain Domain, changes map[string]any) {
 	if s.auditor == nil {
 		return
 	}
+	subject := ActorFrom(ctx)
 	_ = s.auditor.CreateAuditLog(ctx, AuditLogEntry{
+		UserID:     numericUserID(subject),
 		Action:     action,
 		EntityType: entityType,
 		EntityID:   entityID,
 		Changes:    changes,
+		Subject:    subject,
+		Domain:     string(domain),
 	})
 }
 
