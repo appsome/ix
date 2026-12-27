@@ -29,6 +29,11 @@ func AuthMiddleware(ts *TokenService) func(http.Handler) http.Handler {
 	return runtimemw.AuthMiddleware(ts)
 }
 
+// Verifier accepts the tokens of ts wherever the runtime wants an auth.Verifier.
+// With middleware.Authenticate(Verifier(ts)) a request carries an
+// auth.Principal instead of *Claims.
+func Verifier(ts *TokenService) runtimeauth.Verifier { return runtimeauth.LegacyVerifier(ts) }
+
 // GetClaims extracts the claims attached by AuthMiddleware, or false when the
 // request is unauthenticated.
 func GetClaims(r *http.Request) (*Claims, bool) { return runtimemw.GetClaims(r) }

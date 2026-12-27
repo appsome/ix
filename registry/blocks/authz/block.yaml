@@ -5,7 +5,7 @@
 # glue: the Casbin model, the seed policy you own and edit, the wiring that
 # constructs the enforcer in main.go, and the casbin_rule migration.
 name: authz
-version: 0.1.0
+version: 0.2.0
 category: runtime-glue
 summary: Casbin RBAC-with-domains authorization wired into chi + gqlgen.
 
@@ -15,7 +15,7 @@ requires:
 
 runtime:
   module: github.com/appsome/ix/runtime
-  version: v0.1.0
+  version: v0.6.0
   packages: [authz, middleware]
 
 vars:

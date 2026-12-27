@@ -11,6 +11,9 @@
 //	admin-cli role assign --user alice --role ADMIN --dom '*'
 //	admin-cli role remove --user alice --role ADMIN --dom '*'
 //
+// With AUTHZ_TREE=true a role is also valid in the tenants below --dom; --exact
+// limits it to that one tenant.
+//
 // Written once by the admin-cli block; extend it with project-specific commands.
 package main
 
@@ -160,16 +163,24 @@ func roleCmd(ctx context.Context, svc *authz.Service, args []string) error {
 		user := fs.String("user", "", "user id")
 		role := fs.String("role", "", "role name (e.g. ADMIN)")
 		dom := fs.String("dom", "*", "tenant domain ('*' = cross-tenant)")
+		exact := fs.Bool("exact", false, "only this tenant, not the ones below it (needs AUTHZ_TREE=true)")
 		if err := fs.Parse(args[1:]); err != nil {
 			return err
 		}
 		if *user == "" || *role == "" {
 			return fmt.Errorf("role %s: --user and --role are required", args[0])
 		}
+		domain := runtimeauthz.Domain(*dom)
+		if *exact {
+			if domain == runtimeauthz.CrossTenantDomain {
+				return fmt.Errorf("role %s: --exact needs --dom with one tenant", args[0])
+			}
+			domain = runtimeauthz.ExactDomain(domain)
+		}
 		row := runtimeauthz.GroupingRow{
 			User:   runtimeauthz.Subject(*user),
 			Role:   runtimeauthz.Subject(*role),
-			Domain: runtimeauthz.Domain(*dom),
+			Domain: domain,
 		}
 		var changed bool
 		var err error
@@ -204,8 +215,8 @@ Usage:
   admin-cli policy add    --sub <s> --dom <d> --obj <r> --act <a>
   admin-cli policy remove --sub <s> --dom <d> --obj <r> --act <a>
   admin-cli role list
-  admin-cli role assign --user <u> --role <r> --dom <d>
-  admin-cli role remove --user <u> --role <r> --dom <d>
+  admin-cli role assign --user <u> --role <r> --dom <d> [--exact]
+  admin-cli role remove --user <u> --role <r> --dom <d> [--exact]
 
 Connects via the DB_USER/DB_PASS/DB_HOST/DB_NAME environment variables.`)
 	return nil

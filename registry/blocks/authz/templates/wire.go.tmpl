@@ -8,6 +8,9 @@ import (
 	"context"
 	"database/sql"
 	_ "embed"
+	"fmt"
+	"os"
+	"strconv"
 
 	runtimeauthz "github.com/appsome/ix/runtime/authz"
 )
@@ -24,12 +27,41 @@ func Model() string { return modelConf }
 // SeedPolicy returns the embedded seed policy CSV loaded on a fresh install.
 func SeedPolicy() []byte { return seedPolicyCSV }
 
+// Tree says which tenant is below which. It is used only with AUTHZ_TREE=true,
+// where a role granted in a tenant is also valid in the tenants below it. Fill
+// it before serving requests and again after every change:
+//
+//	parents := map[string]string{} // tenant to the tenant above it, from your table
+//	if err := authz.Tree.Replace(parents); err != nil {
+//		return err
+//	}
+var Tree = new(runtimeauthz.Tree)
+
+// Options returns the options NewService builds the enforcer with.
+func Options() ([]runtimeauthz.Option, error) {
+	opts := []runtimeauthz.Option{runtimeauthz.WithModel(Model())}
+	if v := os.Getenv("AUTHZ_TREE"); v != "" {
+		on, err := strconv.ParseBool(v)
+		if err != nil {
+			return nil, fmt.Errorf("authz: AUTHZ_TREE: %w", err)
+		}
+		if on {
+			opts = append(opts, runtimeauthz.WithAncestors(Tree.Ancestors))
+		}
+	}
+	return opts, nil
+}
+
 // NewService constructs the authz enforcer for {{.Module}}, passing the
 // project-owned model via WithModel so edits to model.conf take effect without
 // touching the runtime module. connString/channel drive the multi-replica
 // LISTEN/NOTIFY watcher; pass an empty channel to use the runtime default.
 func NewService(ctx context.Context, db *sql.DB, connString, channel string) (*runtimeauthz.Service, error) {
-	return runtimeauthz.NewServiceWithWatcher(ctx, db, connString, channel, runtimeauthz.WithModel(Model()))
+	opts, err := Options()
+	if err != nil {
+		return nil, err
+	}
+	return runtimeauthz.NewServiceWithWatcher(ctx, db, connString, channel, opts...)
 }
 
 // Re-export the runtime types the rest of {{.Module}} references, so callers

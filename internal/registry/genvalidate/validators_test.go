@@ -208,7 +208,56 @@ func TestValidate_GenerateAndBuild(t *testing.T) {
 	if out, err := runTool(p.root, "go", "build", "./..."); err != nil {
 		t.Errorf("go build ./... failed on the generated project:\n%s", out)
 	}
+
+	// 5. the authz glue turns the tenant tree on and off.
+	if err := os.WriteFile(filepath.Join(p.root, "internal/authz/tree_test.go"), []byte(authzTreeTest), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if out, err := runTool(p.root, "go", "test", "./internal/authz/"); err != nil {
+		t.Errorf("authz tree test failed on the generated project:\n%s", out)
+	}
 }
+
+const authzTreeTest = `package authz
+
+import (
+	"context"
+	"testing"
+
+	runtimeauthz "github.com/appsome/ix/runtime/authz"
+)
+
+func TestTree(t *testing.T) {
+	ctx := context.Background()
+	if err := Tree.Replace(map[string]string{"child": "parent"}); err != nil {
+		t.Fatal(err)
+	}
+	for value, want := range map[string]bool{"": false, "false": false, "true": true} {
+		t.Setenv("AUTHZ_TREE", value)
+		opts, err := Options()
+		if err != nil {
+			t.Fatal(err)
+		}
+		s, err := runtimeauthz.NewInMemoryServiceForTesting(opts...)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := s.AddPolicy(ctx, runtimeauthz.PolicyRow{Subject: "editor", Domain: "*", Resource: "/x", Action: "GET"}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := s.AddGroupingPolicy(ctx, runtimeauthz.GroupingRow{User: "alice", Role: "editor", Domain: "parent"}); err != nil {
+			t.Fatal(err)
+		}
+		if got, err := s.Enforce(ctx, "alice", "child", "/x", "GET"); err != nil || got != want {
+			t.Errorf("AUTHZ_TREE=%q: %v, %v", value, got, err)
+		}
+	}
+	t.Setenv("AUTHZ_TREE", "maybe")
+	if _, err := Options(); err == nil {
+		t.Error("a bad AUTHZ_TREE is accepted")
+	}
+}
+`
 
 func isNetworkErr(out string) bool {
 	for _, sig := range []string{

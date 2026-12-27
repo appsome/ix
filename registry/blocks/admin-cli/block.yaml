@@ -6,7 +6,7 @@
 # Built with the standard library flag package, matching the ix CLI's own style
 # (no cobra), so it adds no new external dependency.
 name: admin-cli
-version: 0.1.0
+version: 0.1.1
 category: infra
 summary: CLI for user/role/policy management.
 
