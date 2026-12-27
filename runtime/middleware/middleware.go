@@ -145,7 +145,8 @@ func resolveSubject(claims *auth.Claims) authz.Subject {
 }
 
 // ExtractBearerToken pulls a bearer token from the ?token= query parameter or
-// the Authorization header.
+// the Authorization header. A token in a URL ends up in logs: new code uses
+// Authenticate or BearerFromHeader, which read the header only.
 func ExtractBearerToken(r *http.Request) (string, error) {
 	if token := strings.TrimSpace(r.URL.Query().Get("token")); token != "" {
 		return token, nil
