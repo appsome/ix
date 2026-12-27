@@ -49,6 +49,8 @@ type Service struct {
 	auditor  Auditor
 	model    string
 	watcher  PolicyWatcher
+
+	ancestors func(domain string) []string
 }
 
 // Option configures a Service at construction time.
@@ -74,6 +76,17 @@ func WithAuditor(a Auditor) Option {
 // invoked from Service.Close().
 func WithWatcher(w PolicyWatcher) Option {
 	return func(s *Service) { s.watcher = w }
+}
+
+// WithAncestors makes a role granted in a domain valid in the domains below it.
+// ancestors returns the domains above the given one; Tree.Ancestors fits. It is
+// called on every check, so a changed tree is in force at once.
+//
+// With this option a role granted in CrossTenantDomain is valid in every
+// domain, and one granted in ExactDomain(d) in d and not below. Without it a
+// role is valid only in the very domain it was granted in.
+func WithAncestors(ancestors func(domain string) []string) Option {
+	return func(s *Service) { s.ancestors = ancestors }
 }
 
 // NewService creates an enforcer backed by db. Sharing the same *sql.DB as the
@@ -149,6 +162,17 @@ func newServiceFromAdapter(adapter persist.Adapter, opts ...Option) (*Service, e
 	}
 	if err != nil {
 		return nil, fmt.Errorf("authz: failed to construct enforcer: %w", err)
+	}
+
+	if svc.ancestors != nil {
+		rm := enforcer.GetNamedRoleManager("g")
+		if rm == nil {
+			return nil, errors.New("authz: WithAncestors needs a model with the role definition g")
+		}
+		enforcer.SetNamedRoleManager("g", &treeRoleManager{RoleManager: rm, ancestors: svc.ancestors})
+		if err := enforcer.BuildRoleLinks(); err != nil {
+			return nil, fmt.Errorf("authz: failed to build role links: %w", err)
+		}
 	}
 
 	svc.enforcer = enforcer
@@ -316,6 +340,7 @@ func (s *Service) ListPolicies() ([]PolicyRow, error) {
 
 // GetRolesForUser returns the roles assigned to user within domain. An empty
 // domain falls back to Casbin's no-domain lookup (every role for the user).
+// Roles that WithAncestors makes valid from another domain are not listed.
 func (s *Service) GetRolesForUser(user Subject, domain Domain) ([]Subject, error) {
 	if s == nil || s.enforcer == nil {
 		return nil, errors.New("authz: enforcer is not initialised")
