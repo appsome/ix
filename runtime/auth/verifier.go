@@ -17,7 +17,8 @@ var (
 )
 
 // Verifier turns a bearer token into the principal it stands for. An error is
-// ErrMissingToken, or wraps ErrInvalidToken or ErrKeysUnavailable. Its text
+// ErrMissingToken, or wraps ErrInvalidToken (and ErrTokenExpired, when the token
+// has expired) or ErrKeysUnavailable. Its text
 // names the check that failed: it is for the log, not for the caller.
 type Verifier interface {
 	Verify(ctx context.Context, token string) (*Principal, error)

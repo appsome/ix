@@ -255,6 +255,9 @@ func TestJWKSVerifierClaims(t *testing.T) {
 		if tc.ok != (err == nil) || (!tc.ok && !errors.Is(err, ErrInvalidToken)) {
 			t.Errorf("%s: err = %v", tc.name, err)
 		}
+		if errors.Is(err, ErrTokenExpired) != (tc.name == "expired") {
+			t.Errorf("%s: ErrTokenExpired: %v", tc.name, err)
+		}
 		if tc.name == "org upper case" && p != nil && p.OrgID != testOrg {
 			t.Errorf("org = %q, want lower case", p.OrgID)
 		}
@@ -340,11 +343,66 @@ func TestJWKSVerifierRotation(t *testing.T) {
 		t.Errorf("%d requests inside the retry interval, want 2", n)
 	}
 
-	// a key that is gone from the set stops working at the next refresh
+	// a key that is gone from the set stops working once the refresh is done,
+	// which the first use after the interval starts
 	srv.set(func() { srv.keys = srv.keys[1:] })
 	c.add(defaultKeyRefresh)
-	if err := verify("old", old); !errors.Is(err, ErrInvalidToken) {
-		t.Errorf("removed key: %v", err)
+	if err := v.Ready(context.Background()); err != nil {
+		t.Error(err)
+	}
+	for deadline := time.Now().Add(5 * time.Second); ; time.Sleep(time.Millisecond) {
+		err := verify("old", old)
+		if errors.Is(err, ErrInvalidToken) {
+			break
+		}
+		if err != nil || time.Now().After(deadline) {
+			t.Fatalf("removed key: %v", err)
+		}
+	}
+}
+
+// An issuer that accepts connections and does not answer must not hold up
+// requests, or fail the readiness, of a service that has the key.
+func TestJWKSVerifierHangingIssuer(t *testing.T) {
+	t.Parallel()
+	c := newClock()
+	key := edKey(t)
+	var hang atomic.Bool
+	release := make(chan struct{})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		if hang.Load() {
+			<-release
+		}
+		_ = json.NewEncoder(w).Encode(jose.JSONWebKeySet{Keys: []jose.JSONWebKey{jwk("k", key.Public())}})
+	}))
+	t.Cleanup(srv.Close)
+	t.Cleanup(func() { close(release) }) // before Close, which waits for the handler
+	v := newVerifier(t, c, srv.URL, nil)
+	verify := func(ctx context.Context) error {
+		_, err := v.Verify(ctx, signRaw(t, jwt.SigningMethodEdDSA, kid("k"), key, validClaims(c.now())))
+		return err
+	}
+	if err := verify(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+
+	hang.Store(true)
+	for _, age := range []time.Duration{30 * time.Second, 5 * time.Minute, 54 * time.Minute} {
+		c.add(age)
+		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+		if err := errors.Join(v.Ready(ctx), verify(ctx), ctx.Err()); err != nil {
+			t.Errorf("%s later: %v", age, err)
+		}
+		cancel()
+	}
+	c.add(time.Minute) // over an hour
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+	defer cancel()
+	if err := v.Ready(ctx); !errors.Is(err, ErrKeysUnavailable) {
+		t.Errorf("Ready with keys that are too old: %v", err)
+	}
+	if err := verify(ctx); !errors.Is(err, ErrKeysUnavailable) {
+		t.Errorf("Verify with keys that are too old: %v", err)
 	}
 }
 
@@ -400,7 +458,7 @@ func TestJWKSVerifierNotModified(t *testing.T) {
 		if _, err := v.Verify(context.Background(), signRaw(t, jwt.SigningMethodEdDSA, kid("k"), key, validClaims(c.now()))); err != nil {
 			t.Fatal(err)
 		}
-		c.add(defaultKeyRefresh)
+		c.add(keysMaxStale) // so that Verify waits for the refresh
 	}
 	if srv.requests.Load() != 3 || srv.notMod.Load() != 2 {
 		t.Errorf("requests = %d, not modified = %d", srv.requests.Load(), srv.notMod.Load())

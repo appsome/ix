@@ -133,8 +133,11 @@ func (s *TokenService) ValidateToken(tokenString string) (*Claims, error) {
 		}
 		return []byte(s.Secret), nil
 	})
+	if errors.Is(err, jwt.ErrTokenExpired) {
+		err = fmt.Errorf("%w: %w", ErrTokenExpired, err)
+	}
 	if err != nil {
-		return nil, fmt.Errorf("%w: %v", ErrInvalidToken, err)
+		return nil, fmt.Errorf("%w: %w", ErrInvalidToken, err)
 	}
 
 	if claims, ok := token.Claims.(*Claims); ok && token.Valid {
