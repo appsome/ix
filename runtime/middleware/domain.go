@@ -27,7 +27,7 @@ var tenantName = regexp.MustCompile(`^[A-Za-z0-9_-]{1,64}$`)
 // takes a token with the scope "subtree" and an inScope that says yes; with a
 // nil inScope only the org of the token is reachable.
 //
-// It is "" for a principal without an org, a guaranteed deny at the enforcer.
+// It is "" for a principal without an org, which must be denied.
 func ResolvePrincipalDomain(r *http.Request, p *auth.Principal, inScope ScopeChecker) (string, error) {
 	if p == nil || p.OrgID == "" {
 		return "", nil
@@ -49,12 +49,28 @@ func ResolvePrincipalDomain(r *http.Request, p *auth.Principal, inScope ScopeChe
 	return target, nil
 }
 
+type domainKey struct{}
+
+// DomainFrom returns the domain that RequireAuthz or RequireAuthzPrincipal
+// checked the request in, and false behind neither. Handlers read and write the
+// data of this domain: with X-Tenant it is not the org of the token. Behind
+// AuthMiddleware it is what ResolveDomain says, so "*" for an admin of no tenant.
+func DomainFrom(ctx context.Context) (string, bool) {
+	domain, ok := ctx.Value(domainKey{}).(string)
+	return domain, ok
+}
+
+func withDomain(r *http.Request, domain string) *http.Request {
+	return r.WithContext(context.WithValue(r.Context(), domainKey{}, domain))
+}
+
 // RequireAuthzPrincipal is RequireAuthz for a principal; the Casbin subject is
-// the subject of the token. It answers
+// the subject of the token. The handler gets the org with DomainFrom. It answers
 //   - 401 when there is no principal (Authenticate did not run),
 //   - 404 when X-Tenant names a tenant out of scope, which for this caller does
 //     not exist,
-//   - 403 when the enforcer or inScope denies, errors, or the enforcer is nil.
+//   - 403 when the principal has no org, when the enforcer or inScope denies or
+//     errors, or when the enforcer is nil.
 func RequireAuthzPrincipal(enforcer authzEnforcer, resource, action string, inScope ScopeChecker) func(http.Handler) http.Handler {
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -69,7 +85,7 @@ func RequireAuthzPrincipal(enforcer authzEnforcer, resource, action string, inSc
 				return
 			}
 			allowed := false
-			if err == nil && enforcer != nil {
+			if err == nil && domain != "" && enforcer != nil {
 				allowed, err = enforcer.Enforce(r.Context(), authz.Subject(p.Subject), authz.Domain(domain),
 					authz.Resource(resource), authz.Action(action))
 			}
@@ -77,7 +93,7 @@ func RequireAuthzPrincipal(enforcer authzEnforcer, resource, action string, inSc
 				writeError(w, http.StatusForbidden, "forbidden")
 				return
 			}
-			next.ServeHTTP(w, r)
+			next.ServeHTTP(w, withDomain(r, domain))
 		})
 	}
 }

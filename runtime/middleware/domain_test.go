@@ -128,3 +128,42 @@ func TestRequireAuthzPrincipal(t *testing.T) {
 		}
 	}
 }
+
+// The handler must learn which tenant was checked: with X-Tenant it is not the
+// org of the token.
+func TestDomainFrom(t *testing.T) {
+	t.Parallel()
+	allow := stubEnforcer{allow: true}
+	byPrincipal := func(p auth.Principal) func(*http.Request) *http.Request {
+		return func(r *http.Request) *http.Request { return r.WithContext(auth.WithPrincipal(r.Context(), &p)) }
+	}
+	byClaims := func(c auth.Claims) func(*http.Request) *http.Request {
+		return func(r *http.Request) *http.Request { return withClaims(r, &c) }
+	}
+	for name, tc := range map[string]struct {
+		mw     func(http.Handler) http.Handler
+		caller func(*http.Request) *http.Request
+		header string
+		want   string // "" when the handler must not run
+	}{
+		"own org":        {RequireAuthzPrincipal(allow, "/x", "GET", nil), byPrincipal(auth.Principal{Subject: "user:1", OrgID: "A"}), "", "A"},
+		"org below":      {RequireAuthzPrincipal(allow, "/x", "GET", answer(true, nil)), byPrincipal(auth.Principal{Subject: "user:1", OrgID: "A", OrgScope: auth.OrgScopeSubtree}), "B", "B"},
+		"no org":         {RequireAuthzPrincipal(allow, "/x", "GET", answer(true, nil)), byPrincipal(auth.Principal{Subject: "user:1"}), "B", ""},
+		"RequireAuthz":   {RequireAuthz(allow, "/x", "GET"), byPrincipal(auth.Principal{Subject: "user:1", OrgID: "A"}), "", "A"},
+		"claims":         {RequireAuthz(allow, "/x", "GET"), byClaims(auth.Claims{UserID: 1, PartyID: "A"}), "B", "A"},
+		"claims, admin":  {RequireAuthz(allow, "/x", "GET"), byClaims(auth.Claims{UserID: 1, PartyID: "A", Role: auth.RoleAdmin}), "B", "B"},
+		"claims, no org": {RequireAuthz(allow, "/x", "GET"), byClaims(auth.Claims{UserID: 1, Role: auth.RoleAdmin}), "", "*"},
+	} {
+		got := ""
+		w := httptest.NewRecorder()
+		tc.mw(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+			got, _ = DomainFrom(r.Context())
+		})).ServeHTTP(w, tc.caller(tenantRequest(tc.header)))
+		if got != tc.want || (w.Code == 200) != (tc.want != "") {
+			t.Errorf("%s: %q, status %d, want %q", name, got, w.Code, tc.want)
+		}
+	}
+	if _, ok := DomainFrom(context.Background()); ok {
+		t.Error("a domain without a check")
+	}
+}
