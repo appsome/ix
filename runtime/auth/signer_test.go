@@ -172,6 +172,9 @@ func TestKeySetRotation(t *testing.T) {
 	if err := ks.Retire(next.ID); err == nil {
 		t.Error("retired the active key")
 	}
+	if err := ks.Retire("typo"); err == nil || len(ks.published) != 2 {
+		t.Errorf("retired a key that is not there: %v, %d published", err, len(ks.published))
+	}
 	if err := ks.Retire(oldID); err != nil {
 		t.Fatal(err)
 	}

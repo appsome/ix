@@ -48,7 +48,7 @@ func TestLegacyVerifier(t *testing.T) {
 		"scoped":       issue(ts, Claims{UserID: 1, Scope: "order:42"}),
 		"garbage":      "x.y.z",
 	} {
-		if _, err := v.Verify(context.Background(), token); !errors.Is(err, ErrInvalidToken) {
+		if _, err := v.Verify(context.Background(), token); !errors.Is(err, ErrInvalidToken) || errors.Is(err, ErrTokenExpired) != (name == "expired") {
 			t.Errorf("%s: err = %v", name, err)
 		}
 	}
