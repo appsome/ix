@@ -31,3 +31,7 @@ auto-attach the middleware. After adding it:
 
 This block is for an app with its own users table and passwords. Its tokens
 carry a role and no permissions, so `middleware.RequirePerm` refuses them.
+
+With `middleware.Authenticate(auth.Verifier(tokenService))` in place of
+`AuthMiddleware`, the caller is `user:<id>` and no longer the email, also in the
+`authz` roles. See "Status" in the README of that block before you change over.

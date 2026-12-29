@@ -1,9 +1,12 @@
 package registry
 
 import (
+	"encoding/json"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"slices"
 )
 
 // FileStatus is the outcome of upgrading a single file.
@@ -164,7 +167,9 @@ func Upgrade(root string, m *Manifest, lock *Lockfile, b *Block, opts UpgradeOpt
 		if res.RuntimeFrom != res.RuntimeTo {
 			res.RuntimeBumped = true
 			if !opts.DryRun && opts.RunHooks {
-				_ = runGoGet(root, b.Runtime.Module, b.Runtime.Version, opts.Logf)
+				if cmd := raiseRuntime(root, b.Runtime); cmd != "" {
+					_ = runHookCmd(root, cmd, opts.Logf)
+				}
 			}
 		}
 	}
@@ -190,13 +195,39 @@ func Upgrade(root string, m *Manifest, lock *Lockfile, b *Block, opts UpgradeOpt
 	return res, nil
 }
 
-func runGoGet(root, module, version string, logf func(string, ...any)) error {
-	target := module
-	if version != "" {
-		target = module + "@" + version
+// raiseRuntime returns the command that raises the project to the runtime version
+// a block needs, or "" when there is nothing to do: "go mod tidy" keeps an older
+// version, and "go get" would lower a newer one that another block needs. A
+// project without the module gets the newest version from "go mod tidy".
+func raiseRuntime(root string, dep *RuntimeDep) string {
+	if dep == nil {
+		return ""
 	}
-	logf("  $ go get %s", target)
-	return runHookCmd(root, "go get "+target, logf)
+	cmd := exec.Command("go", "mod", "edit", "-json")
+	cmd.Dir = root
+	out, err := cmd.Output()
+	if err != nil {
+		return "" // no go.mod or no go: the hooks after this say so
+	}
+	var mod struct {
+		Require []struct{ Path, Version string }
+	}
+	if err := json.Unmarshal(out, &mod); err != nil {
+		return ""
+	}
+	for _, r := range mod.Require {
+		if r.Path == dep.Module && slices.Compare(release(r.Version), release(dep.Version)) < 0 {
+			return "go get " + dep.Module + "@" + dep.Version
+		}
+	}
+	return ""
+}
+
+// release returns the three numbers of a version like v0.6.0 or v0.6.0-rc.1.
+func release(version string) []int {
+	n := make([]int, 3)
+	_, _ = fmt.Sscanf(version, "v%d.%d.%d", &n[0], &n[1], &n[2])
+	return n
 }
 
 func renderAndRunHooks(root string, hooks []string, vars map[string]any, logf func(string, ...any)) {

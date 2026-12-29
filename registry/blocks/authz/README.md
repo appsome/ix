@@ -13,8 +13,21 @@ Status: **available**. `ix add authz` vendors:
 
 It patches `cmd/api/main.go` at the `ix:wire-services` anchor to construct the
 service. Gate routes with `middleware.RequireAuthz(authzService, resource,
-action)` from the runtime; it works behind `AuthMiddleware` and behind
-`Authenticate`.
+action)` from the runtime. In the handler, `middleware.DomainFrom(ctx)` is the
+tenant that was checked.
+
+`RequireAuthz` works behind both middlewares for authentication, but they name
+the caller differently:
+
+| Behind | Grant roles to | Tenant |
+|---|---|---|
+| `AuthMiddleware` | the email (`admin@example.com`), or the user id without one | `X-Tenant` for ADMIN, else the party of the token, else `*` for ADMIN |
+| `Authenticate` | the subject of the token (`user:42`, `svc:billing`) | the org of the token; without one the answer is 403 |
+
+Before you change from the first to the second, grant the roles again to the
+subjects, with `admin-cli role assign --user user:42 ...`, and see that the
+tokens have an org. The admin in `seed_policy.csv` is an email, so it has no
+access behind `Authenticate`.
 
 ## Tree domains
 
