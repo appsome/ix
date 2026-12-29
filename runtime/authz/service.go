@@ -83,7 +83,7 @@ func WithWatcher(w PolicyWatcher) Option {
 // called on every check, so a changed tree is in force at once.
 //
 // With this option a role granted in CrossTenantDomain is valid in every
-// domain, and one granted in ExactDomain(d) in d and not below. Without it a
+// domain but "", and one granted in ExactDomain(d) in d and not below. Without it a
 // role is valid only in the very domain it was granted in.
 func WithAncestors(ancestors func(domain string) []string) Option {
 	return func(s *Service) { s.ancestors = ancestors }

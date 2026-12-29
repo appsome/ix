@@ -70,25 +70,68 @@ func (t *Tree) IsAncestorOrSelf(ancestor, domain string) bool {
 type treeRoleManager struct {
 	rbac.RoleManager
 	ancestors func(domain string) []string
+	// roles holds the direct roles by domain and name. The enforcer asks HasLink
+	// once per role in the policy, and GetRoles is too slow for that.
+	roles map[string]map[string][]string
+}
+
+// The enforcer changes links with the next three methods only, under its write
+// lock, and calls HasLink under its read lock.
+
+func (m *treeRoleManager) Clear() error {
+	m.roles = nil
+	return m.RoleManager.Clear()
+}
+
+func (m *treeRoleManager) AddLink(name, role string, domain ...string) error {
+	if err := m.RoleManager.AddLink(name, role, domain...); err != nil {
+		return err
+	}
+	return m.copyRoles(name, domain)
+}
+
+func (m *treeRoleManager) DeleteLink(name, role string, domain ...string) error {
+	if err := m.RoleManager.DeleteLink(name, role, domain...); err != nil {
+		return err
+	}
+	return m.copyRoles(name, domain)
+}
+
+func (m *treeRoleManager) copyRoles(name string, domain []string) error {
+	if len(domain) != 1 {
+		return nil // HasLink leaves these to the RoleManager
+	}
+	roles, err := m.GetRoles(name, domain...)
+	if err != nil {
+		return err
+	}
+	if m.roles == nil {
+		m.roles = map[string]map[string][]string{}
+	}
+	if m.roles[domain[0]] == nil {
+		m.roles[domain[0]] = map[string][]string{}
+	}
+	m.roles[domain[0]][name] = roles
+	return nil
 }
 
 // HasLink reports whether name is role or has it in domain, directly or through
-// other roles.
+// other roles. Nobody has a role in the domain "", which stands for a caller
+// without a tenant.
 func (m *treeRoleManager) HasLink(name, role string, domain ...string) (bool, error) {
 	if name == role || len(domain) != 1 {
 		return m.RoleManager.HasLink(name, role, domain...)
 	}
 	d := domain[0]
+	if d == "" {
+		return false, nil
+	}
 	domains := append([]string{d, d + exactSuffix, string(CrossTenantDomain)}, m.ancestors(d)...)
 
 	names := []string{name}
 	for i := 0; i < len(names); i++ {
 		for _, d := range domains {
-			roles, err := m.GetRoles(names[i], d)
-			if err != nil {
-				return false, err
-			}
-			for _, r := range roles {
+			for _, r := range m.roles[d][names[i]] {
 				if r == role {
 					return true, nil
 				}
