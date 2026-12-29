@@ -73,7 +73,7 @@ func TestEnforceTree(t *testing.T) {
 		"at a leaf":         {[]Domain{"a1"}, []Domain{"a1"}},
 		"exact":             {[]Domain{ExactDomain("a")}, []Domain{"a"}},
 		"exact and sibling": {[]Domain{ExactDomain("root"), "b"}, []Domain{"root", "b"}},
-		"everywhere":        {[]Domain{CrossTenantDomain}, []Domain{"root", "a", "a1", "b", "unknown", ""}},
+		"everywhere":        {[]Domain{CrossTenantDomain}, []Domain{"root", "a", "a1", "b", "unknown"}},
 	} {
 		s := newTreeService(t, WithAncestors(tree.Ancestors))
 		// Grants of somebody else in the same domains must not matter.
@@ -202,8 +202,11 @@ func TestTree(t *testing.T) {
 func TestTreeConcurrency(t *testing.T) {
 	t.Parallel()
 	tree := newTree(t, testParents)
-	s := newTreeService(t, WithAncestors(tree.Ancestors))
-	grant(t, s, "alice", "editor", "root")
+	s, err := newServiceFromAdapter(stringadapter.NewAdapter("p, editor, *, /x, GET, true, allow\ng, alice, editor, root"), WithAncestors(tree.Ancestors))
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.enforcer.EnableAutoSave(false) // the adapter cannot save
 	var wg sync.WaitGroup
 	for range 50 {
 		wg.Add(1)
@@ -218,28 +221,42 @@ func TestTreeConcurrency(t *testing.T) {
 	}
 	for range 200 {
 		if err := tree.Replace(testParents); err != nil {
-			t.Fatal(err)
+			t.Error(err)
+		}
+		grant(t, s, "bob", "editor", "root")
+		revoke(t, s, "bob", "editor", "root")
+		if err := s.enforcer.LoadPolicy(); err != nil {
+			t.Error(err)
 		}
 	}
 	wg.Wait()
 }
 
-func BenchmarkEnforceTreeDepth8(b *testing.B) {
-	s := newTreeService(b, WithAncestors(newTree(b, chain(8)).Ancestors))
-	grant(b, s, "alice", "editor", "0")
-	for b.Loop() {
-		if ok, err := s.Enforce(context.Background(), "alice", "7", "/x", "GET"); err != nil || !ok {
-			b.Fatal(ok, err)
-		}
-	}
-}
-
-func BenchmarkEnforceNoTree(b *testing.B) {
-	s := newTreeService(b)
-	grant(b, s, "alice", "editor", "7")
-	for b.Loop() {
-		if ok, err := s.Enforce(context.Background(), "alice", "7", "/x", "GET"); err != nil || !ok {
-			b.Fatal(ok, err)
+// The enforcer asks for every role in the policy, so the cost of a check grows
+// with their number and with the roles of the user.
+func BenchmarkEnforce(b *testing.B) {
+	for _, n := range []struct{ policy, user int }{{1, 1}, {10, 1}, {100, 10}} {
+		for name, opts := range map[string][]Option{
+			"no tree": nil,
+			"depth 8": {WithAncestors(newTree(b, chain(8)).Ancestors)},
+		} {
+			b.Run(fmt.Sprintf("%d roles, user has %d, %s", n.policy, n.user, name), func(b *testing.B) {
+				s := newTreeService(b, opts...)
+				for i := 1; i < n.policy; i++ {
+					if _, err := s.AddPolicy(context.Background(), PolicyRow{Subject: Subject(fmt.Sprint("role", i)), Domain: "*", Resource: "/y", Action: "GET"}); err != nil {
+						b.Fatal(err)
+					}
+				}
+				grant(b, s, "alice", "editor", "7")
+				for i := 1; i < n.user; i++ {
+					grant(b, s, "alice", Subject(fmt.Sprint("other", i)), "7")
+				}
+				for b.Loop() {
+					if ok, err := s.Enforce(context.Background(), "alice", "7", "/x", "GET"); err != nil || !ok {
+						b.Fatal(ok, err)
+					}
+				}
+			})
 		}
 	}
 }

@@ -164,7 +164,8 @@ func (ks *KeySet) Rotate(next SigningKey) error {
 }
 
 // Retire stops publishing the key, so tokens it signed are refused once the
-// verifiers refresh. The key that signs cannot be retired.
+// verifiers refresh. The key that signs cannot be retired, and a kid that is not
+// published is an error.
 func (ks *KeySet) Retire(kid string) error {
 	ks.mu.Lock()
 	defer ks.mu.Unlock()
@@ -172,6 +173,9 @@ func (ks *KeySet) Retire(kid string) error {
 		return errors.New("auth: the active key cannot be retired")
 	}
 	kept := slices.DeleteFunc(slices.Clone(ks.published), func(k publishedKey) bool { return k.id == kid })
+	if len(kept) == len(ks.published) {
+		return fmt.Errorf("auth: no key with the id %q is published", kid)
+	}
 	return ks.publish(kept)
 }
 

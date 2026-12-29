@@ -67,6 +67,8 @@ func AuthMiddleware(v tokenValidator) func(http.Handler) http.Handler {
 //   - 401 when no claims are present (AuthMiddleware did not run).
 //   - 403 when the enforcer denies, errors, or is nil (fail-closed).
 //
+// The handler gets the domain of the check with DomainFrom.
+//
 // Behind Authenticate, where there is a principal and no claims, it is
 // RequireAuthzPrincipal without a ScopeChecker.
 //
@@ -93,10 +95,11 @@ func RequireAuthz(enforcer authzEnforcer, resource, action string) func(http.Han
 				return
 			}
 
+			domain := ResolveDomain(r, claims)
 			allowed, err := enforcer.Enforce(
 				r.Context(),
 				resolveSubject(claims),
-				authz.Domain(ResolveDomain(r, claims)),
+				authz.Domain(domain),
 				authz.Resource(resource),
 				authz.Action(action),
 			)
@@ -106,7 +109,7 @@ func RequireAuthz(enforcer authzEnforcer, resource, action string) func(http.Han
 				http.Error(w, "Forbidden", http.StatusForbidden)
 				return
 			}
-			next.ServeHTTP(w, r)
+			next.ServeHTTP(w, withDomain(r, domain))
 		})
 	}
 }

@@ -83,7 +83,8 @@ type JWKSVerifierOptions struct {
 	// HTTPClient fetches the key set. Nil is a client that does not follow
 	// redirects. A request is bounded to 5 seconds with any client.
 	HTTPClient *http.Client
-	// Refresh is how old the key set may get. Zero is 5 minutes.
+	// Refresh is how old the key set may get before the next use of it loads a
+	// new one in the background. Zero is 5 minutes.
 	Refresh time.Duration
 	// Now is the clock. Nil is time.Now.
 	Now func() time.Time
@@ -164,8 +165,9 @@ func NewJWKSVerifier(opts JWKSVerifierOptions) (*JWKSVerifier, error) {
 	}, nil
 }
 
-// Ready loads the key set if it is not loaded yet, for a readiness probe. It
-// always succeeds for a verifier with its own Keys.
+// Ready reports whether tokens can be verified, for a readiness probe. It loads
+// the key set if it is not loaded yet; keys that are, serve on while the issuer
+// is down. It always succeeds for a verifier with its own Keys.
 func (v *JWKSVerifier) Ready(ctx context.Context) error {
 	if c, ok := v.keys.(*jwksCache); ok {
 		return c.ready(ctx)
@@ -189,6 +191,9 @@ func (v *JWKSVerifier) Verify(ctx context.Context, token string) (*Principal, er
 	})
 	if errors.Is(err, ErrKeysUnavailable) {
 		return nil, err
+	}
+	if errors.Is(err, jwt.ErrTokenExpired) {
+		err = fmt.Errorf("%w: %w", ErrTokenExpired, err)
 	}
 	if err != nil {
 		return nil, fmt.Errorf("%w: %w", ErrInvalidToken, err)
@@ -391,11 +396,11 @@ type jwksCache struct {
 }
 
 func (c *jwksCache) Key(ctx context.Context, kid string) (crypto.PublicKey, string, error) {
+	usable := c.usable(ctx)
 	c.mu.Lock()
 	k, found := c.keys[kid]
-	fresh := c.age() < c.refresh
 	c.mu.Unlock()
-	if found && fresh {
+	if found && usable {
 		return k.key, k.alg, nil
 	}
 
@@ -406,7 +411,7 @@ func (c *jwksCache) Key(ctx context.Context, kid string) (crypto.PublicKey, stri
 
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if c.age() >= max(keysMaxStale, c.refresh) {
+	if c.age() >= c.maxAge() {
 		return nil, "", c.unavailable()
 	}
 	if k, found = c.keys[kid]; found {
@@ -420,16 +425,38 @@ func (c *jwksCache) Key(ctx context.Context, kid string) (crypto.PublicKey, stri
 }
 
 func (c *jwksCache) ready(ctx context.Context) error {
+	if c.usable(ctx) {
+		return nil
+	}
 	if err := c.update(ctx); err != nil {
 		return fmt.Errorf("%w: %w", ErrKeysUnavailable, err)
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if c.age() >= max(keysMaxStale, c.refresh) {
+	if c.age() >= c.maxAge() {
 		return c.unavailable()
 	}
 	return nil
 }
+
+// usable reports whether the loaded keys may still serve. When they are due for
+// a refresh it starts one and does not wait: an issuer that hangs must not hold
+// up requests that a key at hand can answer.
+func (c *jwksCache) usable(ctx context.Context) bool {
+	c.mu.Lock()
+	age := c.age()
+	c.mu.Unlock()
+	if age >= c.maxAge() {
+		return false
+	}
+	if age >= c.refresh {
+		c.start(ctx)
+	}
+	return true
+}
+
+// maxAge is how old keys may get while the endpoint fails.
+func (c *jwksCache) maxAge() time.Duration { return max(keysMaxStale, c.refresh) }
 
 // age is how long ago the endpoint confirmed the keys. The caller holds mu.
 func (c *jwksCache) age() time.Duration {
@@ -448,25 +475,30 @@ func (c *jwksCache) unavailable() error {
 	return fmt.Errorf("%w: %w", ErrKeysUnavailable, c.lastErr)
 }
 
-// update asks the endpoint for the key set, unless it was asked a moment ago,
-// and waits for the answer. Its error is only that ctx ended; the result of the
-// request is in lastErr.
-func (c *jwksCache) update(ctx context.Context) error {
+// start asks the endpoint for the key set, unless it was asked a moment ago. The
+// channel is closed when the request under way ends; it is nil when there is none.
+func (c *jwksCache) start(ctx context.Context) <-chan struct{} {
 	c.mu.Lock()
-	done := c.inflight
-	if done == nil {
+	defer c.mu.Unlock()
+	if c.inflight == nil {
 		if !c.triedAt.IsZero() && c.now().Sub(c.triedAt) < keysRetryInterval {
-			c.mu.Unlock()
 			return nil
 		}
 		c.triedAt = c.now()
-		done = make(chan struct{})
-		c.inflight = done
+		c.inflight = make(chan struct{})
 		// not bound to the request that asks: others wait for this answer too
-		go c.fetch(context.WithoutCancel(ctx), done)
+		go c.fetch(context.WithoutCancel(ctx), c.inflight)
 	}
-	c.mu.Unlock()
+	return c.inflight
+}
 
+// update is start and waits for the answer. Its error is only that ctx ended;
+// the result of the request is in lastErr.
+func (c *jwksCache) update(ctx context.Context) error {
+	done := c.start(ctx)
+	if done == nil {
+		return nil
+	}
 	select {
 	case <-done:
 		return nil
