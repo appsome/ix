@@ -45,7 +45,8 @@ const CrossTenantDomain Domain = "*"
 const DefaultCondition = "true"
 
 // TenantHeader is the HTTP header that scopes a request to a specific tenant.
-// Its value is the full Casbin domain string, used verbatim.
+// Its value is the full Casbin domain string. It is a wish of the caller:
+// runtime/middleware checks it against the token before using it.
 const TenantHeader = "X-Tenant"
 
 // PolicyRow is the shape of a `p` row, a convenience for ListPolicies callers.

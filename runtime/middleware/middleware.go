@@ -67,13 +67,24 @@ func AuthMiddleware(v tokenValidator) func(http.Handler) http.Handler {
 //   - 401 when no claims are present (AuthMiddleware did not run).
 //   - 403 when the enforcer denies, errors, or is nil (fail-closed).
 //
+// The handler gets the domain of the check with DomainFrom.
+//
+// Behind Authenticate, where there is a principal and no claims, it is
+// RequireAuthzPrincipal without a ScopeChecker.
+//
 // resource and action are forwarded verbatim to Enforce; routes pass the same
 // shape the seed policy uses (e.g. "/sessions/:id", "GET").
 func RequireAuthz(enforcer authzEnforcer, resource, action string) func(http.Handler) http.Handler {
+	byPrincipal := RequireAuthzPrincipal(enforcer, resource, action, nil)
 	return func(next http.Handler) http.Handler {
+		principalNext := byPrincipal(next)
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			claims, ok := r.Context().Value(ClaimsContextKey).(*auth.Claims)
 			if !ok || claims == nil {
+				if _, ok := auth.PrincipalFrom(r.Context()); ok {
+					principalNext.ServeHTTP(w, r)
+					return
+				}
 				http.Error(w, "Unauthorized", http.StatusUnauthorized)
 				return
 			}
@@ -84,10 +95,11 @@ func RequireAuthz(enforcer authzEnforcer, resource, action string) func(http.Han
 				return
 			}
 
+			domain := ResolveDomain(r, claims)
 			allowed, err := enforcer.Enforce(
 				r.Context(),
 				resolveSubject(claims),
-				authz.Domain(ResolveDomain(r, claims)),
+				authz.Domain(domain),
 				authz.Resource(resource),
 				authz.Action(action),
 			)
@@ -97,7 +109,7 @@ func RequireAuthz(enforcer authzEnforcer, resource, action string) func(http.Han
 				http.Error(w, "Forbidden", http.StatusForbidden)
 				return
 			}
-			next.ServeHTTP(w, r)
+			next.ServeHTTP(w, withDomain(r, domain))
 		})
 	}
 }
@@ -109,20 +121,25 @@ func GetClaims(r *http.Request) (*auth.Claims, bool) {
 }
 
 // ResolveDomain returns the Casbin domain scoping a request. Order:
-//  1. X-Tenant header (verbatim) — lets an admin scope without re-issuing a JWT.
+//  1. the X-Tenant header (verbatim), for ADMIN callers only: it lets an admin
+//     scope without re-issuing a JWT. From anyone else it is ignored.
 //  2. claims.PartyID if non-empty.
 //  3. the cross-tenant wildcard "*" for ADMIN callers.
 //  4. "" otherwise — a guaranteed deny at the enforcer.
 func ResolveDomain(r *http.Request, claims *auth.Claims) string {
-	if r != nil {
+	if claims == nil {
+		return ""
+	}
+	admin := claims.Role == auth.RoleAdmin
+	if admin && r != nil {
 		if header := strings.TrimSpace(r.Header.Get(authz.TenantHeader)); header != "" {
 			return header
 		}
 	}
-	if claims != nil && strings.TrimSpace(claims.PartyID) != "" {
+	if strings.TrimSpace(claims.PartyID) != "" {
 		return claims.PartyID
 	}
-	if claims != nil && claims.Role == auth.RoleAdmin {
+	if admin {
 		return string(authz.CrossTenantDomain)
 	}
 	return ""
@@ -145,7 +162,8 @@ func resolveSubject(claims *auth.Claims) authz.Subject {
 }
 
 // ExtractBearerToken pulls a bearer token from the ?token= query parameter or
-// the Authorization header.
+// the Authorization header. A token in a URL ends up in logs: new code uses
+// Authenticate or BearerFromHeader, which read the header only.
 func ExtractBearerToken(r *http.Request) (string, error) {
 	if token := strings.TrimSpace(r.URL.Query().Get("token")); token != "" {
 		return token, nil
