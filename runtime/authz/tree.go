@@ -19,8 +19,9 @@ const exactSuffix = "!"
 func ExactDomain(d Domain) Domain { return d + exactSuffix }
 
 // Tree holds which domain is below which. The application fills it with Replace,
-// at the start and after every change. The zero value is an empty tree, and all
-// methods may be called concurrently.
+// at the start and after every change, in every process: the policy watcher does
+// not carry the tree. The zero value is an empty tree, and all methods may be
+// called concurrently.
 type Tree struct {
 	parents atomic.Pointer[map[string]string]
 }
@@ -72,47 +73,31 @@ type treeRoleManager struct {
 	ancestors func(domain string) []string
 	// roles holds the direct roles by domain and name. The enforcer asks HasLink
 	// once per role in the policy, and GetRoles is too slow for that.
-	roles map[string]map[string][]string
+	roles map[[2]string][]string
 }
 
 // The enforcer changes links with the next three methods only, under its write
 // lock, and calls HasLink under its read lock.
 
 func (m *treeRoleManager) Clear() error {
-	m.roles = nil
+	m.roles = map[[2]string][]string{}
 	return m.RoleManager.Clear()
 }
 
 func (m *treeRoleManager) AddLink(name, role string, domain ...string) error {
-	if err := m.RoleManager.AddLink(name, role, domain...); err != nil {
-		return err
+	if len(domain) == 1 { // HasLink leaves the others to the RoleManager
+		key := [2]string{domain[0], name}
+		m.roles[key] = append(m.roles[key], role)
 	}
-	return m.copyRoles(name, domain)
+	return m.RoleManager.AddLink(name, role, domain...)
 }
 
 func (m *treeRoleManager) DeleteLink(name, role string, domain ...string) error {
-	if err := m.RoleManager.DeleteLink(name, role, domain...); err != nil {
-		return err
+	if len(domain) == 1 {
+		key := [2]string{domain[0], name}
+		m.roles[key] = slices.DeleteFunc(m.roles[key], func(r string) bool { return r == role })
 	}
-	return m.copyRoles(name, domain)
-}
-
-func (m *treeRoleManager) copyRoles(name string, domain []string) error {
-	if len(domain) != 1 {
-		return nil // HasLink leaves these to the RoleManager
-	}
-	roles, err := m.GetRoles(name, domain...)
-	if err != nil {
-		return err
-	}
-	if m.roles == nil {
-		m.roles = map[string]map[string][]string{}
-	}
-	if m.roles[domain[0]] == nil {
-		m.roles[domain[0]] = map[string][]string{}
-	}
-	m.roles[domain[0]][name] = roles
-	return nil
+	return m.RoleManager.DeleteLink(name, role, domain...)
 }
 
 // HasLink reports whether name is role or has it in domain, directly or through
@@ -131,7 +116,7 @@ func (m *treeRoleManager) HasLink(name, role string, domain ...string) (bool, er
 	names := []string{name}
 	for i := 0; i < len(names); i++ {
 		for _, d := range domains {
-			for _, r := range m.roles[d][names[i]] {
+			for _, r := range m.roles[[2]string{d, names[i]}] {
 				if r == role {
 					return true, nil
 				}

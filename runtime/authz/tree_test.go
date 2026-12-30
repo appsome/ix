@@ -8,7 +8,6 @@ import (
 	"testing"
 
 	"github.com/casbin/casbin/v2/model"
-	"github.com/casbin/casbin/v2/persist"
 	stringadapter "github.com/casbin/casbin/v2/persist/string-adapter"
 )
 
@@ -134,7 +133,7 @@ func TestEnforceTreeMoves(t *testing.T) {
 // changed it, keeps the tree.
 func TestEnforceTreeAfterLoad(t *testing.T) {
 	t.Parallel()
-	var adapter persist.Adapter = stringadapter.NewAdapter("p, editor, *, /x, GET, true, allow\ng, alice, editor, a")
+	adapter := stringadapter.NewAdapter("p, editor, *, /x, GET, true, allow\ng, alice, editor, a")
 	s, err := newServiceFromAdapter(adapter, WithAncestors(newTree(t, testParents).Ancestors))
 	if err != nil {
 		t.Fatal(err)
@@ -144,6 +143,44 @@ func TestEnforceTreeAfterLoad(t *testing.T) {
 		t.Fatal(err)
 	}
 	wantDomains(t, s, "loaded again", "a", "a1")
+	adapter.Line = "p, editor, *, /x, GET, true, allow"
+	if err := s.enforcer.LoadPolicy(); err != nil {
+		t.Fatal(err)
+	}
+	wantDomains(t, s, "revoked by another replica")
+}
+
+// A user who is blocked in a and has nothing in b may do nothing in x, also when
+// x moves from a to b in the middle of a check.
+func TestEnforceTreeMovesDuringCheck(t *testing.T) {
+	t.Parallel()
+	for moves := range 8 {
+		calls := 0
+		s := newTreeService(t, WithAncestors(func(string) []string {
+			if calls++; calls > moves {
+				return []string{"b"}
+			}
+			return []string{"a"}
+		}))
+		if _, err := s.AddPolicy(context.Background(), PolicyRow{Subject: "blocked", Domain: "*", Resource: "/x", Action: "GET", Effect: EffectDeny}); err != nil {
+			t.Fatal(err)
+		}
+		grant(t, s, "alice", "editor", "a")
+		grant(t, s, "alice", "blocked", "a")
+		if ok, err := s.Enforce(context.Background(), "alice", "x", "/x", "GET"); err != nil || ok {
+			t.Errorf("moved after %d calls: %v, %v", moves, ok, err)
+		}
+	}
+}
+
+func TestEnforceUnstableAncestors(t *testing.T) {
+	t.Parallel()
+	calls := 0
+	s := newTreeService(t, WithAncestors(func(string) []string { calls++; return []string{fmt.Sprint(calls)} }))
+	grant(t, s, "alice", "editor", CrossTenantDomain)
+	if ok, err := s.Enforce(context.Background(), "alice", "x", "/x", "GET"); err == nil || ok {
+		t.Error(ok, err)
+	}
 }
 
 func TestWithAncestorsNeedsRoles(t *testing.T) {

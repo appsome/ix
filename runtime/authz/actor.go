@@ -2,8 +2,6 @@ package authz
 
 import (
 	"context"
-	"strconv"
-	"strings"
 
 	"github.com/appsome/ix/runtime/auth"
 )
@@ -11,8 +9,8 @@ import (
 type actorKey struct{}
 
 // WithActor names who makes the policy changes done with ctx, for the audit
-// log. Requests behind middleware.Authenticate do not need it; command line
-// tools and jobs do.
+// log. Requests behind middleware.Authenticate and middleware.AuthMiddleware do
+// not need it; command line tools and jobs do.
 func WithActor(ctx context.Context, subject string) context.Context {
 	return context.WithValue(ctx, actorKey{}, subject)
 }
@@ -25,12 +23,4 @@ func ActorFrom(ctx context.Context) string {
 	}
 	p, _ := auth.PrincipalFrom(ctx)
 	return p.EffectiveActor()
-}
-
-func numericUserID(subject string) *int64 {
-	id, err := strconv.ParseInt(strings.TrimPrefix(subject, "user:"), 10, 64)
-	if err != nil {
-		return nil
-	}
-	return &id
 }
