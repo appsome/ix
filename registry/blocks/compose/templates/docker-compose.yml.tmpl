@@ -33,6 +33,22 @@ services:
       timeout: 5s
       retries: 5
 
+  # Off by default. To carry pubsub through it, put COMPOSE_PROFILES=nats and
+  # NATS_URL=nats://nats:4222 in .env.
+  nats:
+    image: nats:2.12-alpine
+    profiles: ["nats"]
+    command: ["-js", "-sd", "/data", "-m", "8222"]
+    ports:
+      - "4222:4222"
+    volumes:
+      - nats_data:/data
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:8222/healthz"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
   migrations:
     build:
       context: .
@@ -57,6 +73,8 @@ services:
       - REST_PORT=8080
       - JWT_SECRET=${JWT_SECRET:-change-me}
       - AUTHZ_TREE=${AUTHZ_TREE:-false}
+      - NATS_URL=${NATS_URL:-}
+      - NATS_PREFIX=${NATS_PREFIX:-}
       - REDIS_ADDR=redis:6379
     ports:
       - "8080:8080"
@@ -89,4 +107,5 @@ services:
 
 volumes:
   postgres_data:
+  nats_data:
   redis_data:

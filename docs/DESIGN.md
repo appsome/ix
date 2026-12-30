@@ -270,13 +270,13 @@ block's `runtime.version` advances.
 | `entity` (generator) | generator | `ix add entity --name foo` scaffolds a full vertical slice (queries + repository + graphqls + resolver, optionally frontend). |
 | `authz` | runtime-glue | Casbin model + seed + watcher wiring; logic in `runtime/authz`. |
 | `auth-jwt` | runtime-glue | JWT issue/validate + claims; logic in `runtime/auth`. |
-| `pubsub` | runtime-glue | in-proc, Postgres NOTIFY or Redis broker; logic in `runtime/pubsub`. |
+| `pubsub` | runtime-glue | in-proc, Postgres NOTIFY, Redis or NATS broker; logic in `runtime/pubsub`. |
 | `metrics` | runtime-glue | Prometheus endpoint + error registry; logic in `runtime/metric`. |
 | `jobs` | runtime-glue | Asynq (Redis) background task queue + worker binary; logic in `runtime/jobs`. |
 | `jobs-admin` | frontend | Optional dashboard to monitor/manage Asynq jobs. |
 | `admin-cli` | infra | user/role/policy management CLI. |
 | `docker` | infra | multi-service Dockerfiles + air hot-reload. |
-| `compose` | infra | docker-compose: postgres(+postgis), redis, services, migrations. |
+| `compose` | infra | docker-compose: postgres(+postgis), redis, optional nats, services, migrations. |
 | `helm` | infra | Helm chart: api Deployment/Service/Ingress/HPA + migrations hook + optional jobs-worker Deployment. |
 | `ci-github` | infra | GitHub Actions: lint/test/build. |
 | `ci-gitlab` | infra | GitLab CI: lint/test/build + pre-commit. |

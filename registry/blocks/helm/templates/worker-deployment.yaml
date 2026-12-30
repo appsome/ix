@@ -45,8 +45,24 @@ spec:
             - name: JOBS_SCHEDULER
               value: "1"
             {{- end }}
+            {{- if .Values.natsCredsSecret }}
+            - name: NATS_CREDS
+              value: /etc/nats/user.creds
+            {{- end }}
+          {{- if .Values.natsCredsSecret }}
+          volumeMounts:
+            - name: nats-creds
+              mountPath: /etc/nats
+              readOnly: true
+          {{- end }}
           resources:
             {{- toYaml .Values.worker.resources | nindent 12 }}
+      {{- if .Values.natsCredsSecret }}
+      volumes:
+        - name: nats-creds
+          secret:
+            secretName: {{ .Values.natsCredsSecret }}
+      {{- end }}
       {{- with .Values.nodeSelector }}
       nodeSelector:
         {{- toYaml . | nindent 8 }}
