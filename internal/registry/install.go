@@ -296,13 +296,19 @@ func applyPatch(root string, p Patch, vars map[string]any) (bool, error) {
 		}
 		imports = append(imports, rendered)
 	}
+	// A file that imports the block's own package is wired already, perhaps by lines
+	// the user has changed since: inserting the body again would break the build.
+	wired := len(imports) > 0
+	for _, imp := range imports {
+		wired = wired && strings.Contains(text, `"`+imp+`"`)
+	}
 	if newText, added := addImports(text, imports); added {
 		text = newText
 		changed = true
 	}
 
 	// 2. Insert the body at the anchor, unless already present.
-	if !strings.Contains(text, strings.TrimSpace(firstLine(insert))) {
+	if !wired && !strings.Contains(text, strings.TrimSpace(firstLine(insert))) {
 		inserted, err := insertAtAnchor(text, p.Anchor, insert)
 		if err != nil {
 			return false, err

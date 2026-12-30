@@ -171,6 +171,39 @@ func main() {
 	}
 }
 
+// The READMEs tell users to change the lines a block has inserted, and "ix upgrade"
+// applies every patch again.
+func TestApplyPatch_KeepsWiringTheUserChanged(t *testing.T) {
+	root := t.TempDir()
+	target := filepath.Join(root, "main.go")
+	const before = "package main\n\nimport (\n\t\"log\"\n)\n\nfunc main() {\n\t// ix:wire-services\n\tlog.Print()\n}\n"
+	if err := os.WriteFile(target, []byte(before), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	p := Patch{File: "main.go", Anchor: "// ix:wire-services", Imports: []string{"{{.Module}}/internal/pubsub"}, Insert: "broker := pubsub.New(dsn)\ndefer broker.Close()"}
+	vars := map[string]any{"Module": "example.com/acme/widgets"}
+	if applied, err := applyPatch(root, p, vars); err != nil || !applied {
+		t.Fatalf("applyPatch = %v, %v, want it applied", applied, err)
+	}
+	got, _ := os.ReadFile(target)
+	changed := strings.Replace(string(got), "pubsub.New(dsn)", "pubsub.New(dsn, \"orders\")", 1)
+	if changed == string(got) {
+		t.Fatalf("the patch is not in the file:\n%s", got)
+	}
+	if err := os.WriteFile(target, []byte(changed), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	applied, err := applyPatch(root, p, vars)
+
+	if err != nil || applied {
+		t.Errorf("applyPatch = %v, %v, want nothing to do", applied, err)
+	}
+	if got, _ := os.ReadFile(target); string(got) != changed {
+		t.Errorf("the file changed:\n%s", got)
+	}
+}
+
 func TestUpgrade_MergesUpstreamWithLocalEdits(t *testing.T) {
 	root := t.TempDir()
 	m := DefaultManifest("gitlab.com/acme/widgets", false)
