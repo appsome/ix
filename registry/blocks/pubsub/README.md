@@ -7,8 +7,8 @@ glue.
 
 Status: **available**. `ix add pubsub` vendors:
 
-- `internal/pubsub/wire.go` — `New(ctx, Options{RedisURL, RedisPrefix, NATSPrefix,
-  DSN, Channels})`; `NewBroker(ctx, dsn, channels...)`, the 0.1 signature; and a
+- `internal/pubsub/wire.go` — `New(ctx, Options{RedisURL, RedisPrefix, DSN,
+  Channels})`; `NewBroker(ctx, dsn, channels...)`, the 0.1 signature; and a
   re-export of the runtime `Broker` interface.
 
 ## Choosing a broker
@@ -26,8 +26,10 @@ Status: **available**. `ix add pubsub` vendors:
 A Redis or NATS broker that cannot connect fails `New`; a Postgres one with
 `Channels` waits for the database. Every broker
 counts `pubsub_published_total`, `pubsub_received_total` and
-`pubsub_dropped_total` by topic; the Redis and NATS brokers also set
-`pubsub_connected`.
+`pubsub_dropped_total` by the part of the topic before its first colon; the Redis
+and NATS brokers also set `pubsub_connected`. Put ids after a colon
+(`session:42`): with `session_42` every id gets counters of its own, which stay until
+the restart.
 Publish ids rather than whole objects and read the state on receipt: a payload
 published while a listener is away is lost to it.
 
@@ -52,15 +54,17 @@ broker and close it on shutdown.
 | Variable | Meaning |
 |---|---|
 | `NATS_URL` | `nats://host:4222`, or `tls://`; several are separated by commas |
+| `NATS_PREFIX` | first part of every subject; `<app>` by default |
 | `NATS_CREDS` | file with the user's credentials |
 | `NATS_NKEY_SEED_FILE` | file with the seed of an NKey user, instead of `NATS_CREDS` |
 | `NATS_TLS_CA` | PEM file with the server's CA, when the system does not know it |
 | `NATS_TLS_CERT`, `NATS_TLS_KEY` | client certificate |
 | `NATS_NAME` | name of the connection in the server's monitoring; the binary's name by default |
 
-Subjects start with `Options.NATSPrefix`, `<app>.pubsub` by default. Give each
-deployment that shares a NATS its own, and allow its user to publish and subscribe
-to `<prefix>.>`; `New` fails when it may not subscribe. Tests can run a server with
+A topic travels on `<NATS_PREFIX>.pubsub.<topic>`. Deployments of one app that share
+a NATS, such as staging and production, hear each other until each has its own
+`NATS_PREFIX`. Allow its user to publish and subscribe to `<NATS_PREFIX>.pubsub.>`;
+`New` fails when it may not subscribe. Tests can run a server with
 `github.com/appsome/ix/runtime/natsx/natstest`.
 
 With the `compose` block: `COMPOSE_PROFILES=nats` and

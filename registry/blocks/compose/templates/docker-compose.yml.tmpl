@@ -74,6 +74,7 @@ services:
       - JWT_SECRET=${JWT_SECRET:-change-me}
       - AUTHZ_TREE=${AUTHZ_TREE:-false}
       - NATS_URL=${NATS_URL:-}
+      - NATS_PREFIX=${NATS_PREFIX:-}
       - REDIS_ADDR=redis:6379
     ports:
       - "8080:8080"

@@ -274,13 +274,22 @@ func TestNewUsesNATS(t *testing.T) {
 		return b
 	}
 	a := open(Options{DSN: "postgres://127.0.0.1:1/x"})
-	b := open(Options{Channels: []string{"topic"}, NATSPrefix: "widgets.pubsub"})
+	t.Setenv("NATS_PREFIX", "widgets") // the default
+	b := open(Options{Channels: []string{"topic"}})
+	t.Setenv("NATS_PREFIX", "staging")
+	staging := open(Options{})
 	defer a.Close()
 	ch, err := b.Subscribe(ctx, "topic")
 	if err != nil {
 		t.Fatal(err)
 	}
 
+	if err := staging.Publish(ctx, "topic", []byte("staging")); err != nil {
+		t.Fatal(err)
+	}
+	if err := staging.Close(); err != nil { // sends it
+		t.Fatal(err)
+	}
 	if err := a.Publish(ctx, "topic", []byte("hello")); err != nil {
 		t.Fatal(err)
 	}
@@ -296,7 +305,8 @@ func TestNewUsesNATS(t *testing.T) {
 	if err := b.Close(); err != nil {
 		t.Error(err)
 	}
-	if _, err := New(ctx, Options{NATSPrefix: "*"}); err == nil {
+	t.Setenv("NATS_PREFIX", "*")
+	if _, err := New(ctx, Options{}); err == nil {
 		t.Error("a wildcard as prefix: no error")
 	}
 	for deadline := time.Now().Add(5 * time.Second); s.NumClients() != 1; time.Sleep(10 * time.Millisecond) {
