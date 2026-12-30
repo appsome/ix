@@ -14,7 +14,7 @@ var (
 	}, []string{"topic"})
 	received = promauto.NewCounterVec(prometheus.CounterOpts{
 		Name: "pubsub_received_total",
-		Help: "Payloads that arrived from Redis or Postgres for this process's subscribers, by topic.",
+		Help: "Payloads that arrived from Redis, NATS or Postgres for this process's subscribers, by topic.",
 	}, []string{"topic"})
 	dropped = promauto.NewCounterVec(prometheus.CounterOpts{
 		Name: "pubsub_dropped_total",
@@ -22,6 +22,6 @@ var (
 	}, []string{"topic"})
 	connected = promauto.NewGauge(prometheus.GaugeOpts{
 		Name: "pubsub_connected",
-		Help: "1 while the Redis broker reaches Redis, 0 while it does not; payloads published meanwhile are lost.",
+		Help: "1 while the broker reaches Redis or NATS, 0 while it does not; payloads published meanwhile can be lost.",
 	})
 )

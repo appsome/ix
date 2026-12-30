@@ -1,5 +1,5 @@
 // Package pubsub provides an in-process publish/subscribe broker plus
-// optional Postgres LISTEN/NOTIFY and Redis drivers. It backs gqlgen GraphQL
+// optional Postgres LISTEN/NOTIFY, Redis and NATS drivers. It backs gqlgen GraphQL
 // subscriptions and lets sibling processes reach each other's subscribers.
 //
 // Callers Publish a payload to a topic and Subscribe to receive a fan-out copy
@@ -14,14 +14,16 @@ package pubsub
 
 import (
 	"context"
+	"log"
 	"sync"
 	"sync/atomic"
+	"time"
 )
 
 // Broker is the surface a Subscription resolver depends on. The in-process
-// implementation is the default; PostgresBroker and RedisBroker compose it
-// with a listening goroutine so publishers in sibling processes reach
-// subscribers via NOTIFY or Redis PUBLISH.
+// implementation is the default; PostgresBroker, RedisBroker and NATSBroker
+// compose it with a listening goroutine so publishers in sibling processes reach
+// subscribers via NOTIFY, Redis PUBLISH or a NATS subject.
 type Broker interface {
 	// Publish fans payload out to every active subscriber on topic.
 	Publish(ctx context.Context, topic string, payload []byte) error
@@ -77,7 +79,7 @@ func (b *InProcessBroker) Publish(ctx context.Context, topic string, payload []b
 }
 
 // deliver hands payload to every local subscriber on topic: Publish's fan-out,
-// and the path a payload from Redis or Postgres takes, which is counted as
+// and the path a payload from Redis, NATS or Postgres takes, which is counted as
 // received rather than published.
 //
 // The sends run under the read lock. unsubscribe and Close close a
@@ -161,4 +163,35 @@ func (b *InProcessBroker) Close() error {
 	}
 	b.mu.Unlock()
 	return nil
+}
+
+const defaultPingInterval = 15 * time.Second
+
+// watch pings the server of a broker every interval: pubsub_connected follows
+// the answer, and a lost or regained connection is logged once (PUBSUB003,
+// PUBSUB004).
+func watch(ctx context.Context, closed <-chan struct{}, interval time.Duration, server string, ping func(context.Context) error) {
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+	up := true
+	for {
+		select {
+		case <-closed:
+			return
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			err := ping(ctx)
+			switch {
+			case err != nil && up:
+				up = false
+				connected.Set(0)
+				log.Printf("PUBSUB003: %s unreachable, payloads published until it is back can be lost: %v", server, err)
+			case err == nil && !up:
+				up = true
+				connected.Set(1)
+				log.Printf("PUBSUB004: %s reachable again", server)
+			}
+		}
+	}
 }

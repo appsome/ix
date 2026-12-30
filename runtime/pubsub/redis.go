@@ -1,10 +1,10 @@
 package pubsub
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
-	"log"
 	"strings"
 	"sync"
 	"time"
@@ -63,10 +63,6 @@ func NewRedisBroker(ctx context.Context, opts RedisOptions) (*RedisBroker, error
 		// The URL may hold a password: the error names neither.
 		return nil, fmt.Errorf("pubsub: redis url: %w", err)
 	}
-	interval := opts.PingInterval
-	if interval == 0 {
-		interval = 15 * time.Second
-	}
 
 	client := redis.NewClient(options)
 	if err := client.Ping(ctx).Err(); err != nil {
@@ -89,7 +85,7 @@ func NewRedisBroker(ctx context.Context, opts RedisOptions) (*RedisBroker, error
 		closed: make(chan struct{}),
 	}
 	go b.run(ctx)
-	go b.watch(ctx, interval)
+	go watch(ctx, b.closed, cmp.Or(opts.PingInterval, defaultPingInterval), "redis", b.Ping)
 	return b, nil
 }
 
@@ -111,34 +107,6 @@ func (b *RedisBroker) run(ctx context.Context) {
 			topic := strings.TrimPrefix(message.Channel, b.prefix)
 			received.WithLabelValues(topic).Inc()
 			b.local.deliver(topic, []byte(message.Payload))
-		}
-	}
-}
-
-// watch pings Redis every interval: pubsub_connected follows the answer, and
-// a lost or regained connection is logged once (PUBSUB003, PUBSUB004).
-func (b *RedisBroker) watch(ctx context.Context, interval time.Duration) {
-	ticker := time.NewTicker(interval)
-	defer ticker.Stop()
-	up := true
-	for {
-		select {
-		case <-b.closed:
-			return
-		case <-ctx.Done():
-			return
-		case <-ticker.C:
-			err := b.Ping(ctx)
-			switch {
-			case err != nil && up:
-				up = false
-				connected.Set(0)
-				log.Printf("PUBSUB003: redis unreachable, payloads published until it is back are lost: %v", err)
-			case err == nil && !up:
-				up = true
-				connected.Set(1)
-				log.Printf("PUBSUB004: redis reachable again")
-			}
 		}
 	}
 }

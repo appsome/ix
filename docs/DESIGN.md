@@ -79,7 +79,8 @@ ix/
 │   ├── authz/                  #   Casbin RBAC-with-domains + psql watcher
 │   ├── auth/                   #   JWT issue/validate, claims
 │   ├── middleware/             #   chi auth/authz/audit middleware
-│   ├── pubsub/                 #   in-proc broker + Postgres NOTIFY and Redis drivers
+│   ├── natsx/                  #   NATS connection + natstest, a server for tests
+│   ├── pubsub/                 #   in-proc broker + Postgres NOTIFY, Redis and NATS drivers
 │   ├── metric/                 #   Prometheus helpers + error registry
 │   └── util/                   #   env, sql null helpers, parse, rand, password
 ├── registry/                   # vendorable blocks (shadcn-style registry)
