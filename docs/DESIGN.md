@@ -337,9 +337,10 @@ project's `go.mod`). **A runtime change that isn't tagged is invisible to every
 downstream project**: they keep resolving the old tag, and a local checkout
 silently drifts from what CI fetches. So whenever you touch `runtime/`:
 
-1. **Tag it.** Cut `runtime/vX.Y.Z` for the new runtime tree (semver: patch for
-   fixes, minor for additive API, major for breaking). This is separate from
-   the CLI/registry version; the runtime versions on its own cadence.
+1. **Tag it.** Add a section to `runtime/CHANGELOG.md`, then cut `runtime/vX.Y.Z`
+   for the new runtime tree (semver: patch for fixes, minor for additive API, major
+   for breaking). This is separate from the CLI/registry version; the runtime
+   versions on its own cadence.
 2. **Bump the block pins.** Update `runtime: version:` in every `block.yaml`
    that imports the changed package(s) (e.g. `auth-jwt`, `authz`, `metrics`,
    `pubsub`) to the new tag, and bump those blocks' own `version:`.
@@ -359,8 +360,8 @@ did not change. If it did, downstream projects can never `go get -u` to the fix.
 ## 11. Status
 
 The framework is built and verified end-to-end. The runtime module
-(`util`, `metric`, `pubsub`, `auth`, `authz`, `middleware`, `jobs`) builds and
-passes hermetic tests. The CLI does `init`, `add`, `list`, `generate`, `migrate`,
+(`util`, `metric`, `pubsub`, `auth`, `authz`, `middleware`, `jobs`, `natsx`) builds
+and passes hermetic tests. The CLI does `init`, `add`, `list`, `generate`, `migrate`,
 `diff`, `upgrade`, and `doctor`, with the 3-way merge engine driving in-place
 block upgrades against the committed `.ix/baseline/`. The block catalogue in §8 is
 fully addable, and a runnable [reference example](../examples/reference) ties the

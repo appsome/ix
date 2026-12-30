@@ -1,0 +1,99 @@
+# Changelog of the runtime
+
+What each version of `github.com/appsome/ix/runtime` adds, and what behaves
+differently after an upgrade. Nothing here stops a project from compiling: a
+breaking change bumps the major version. Blocks and the `ix` command have their own
+versions.
+
+## v0.7.0
+
+NATS as a second way to carry messages between processes, and to keep background
+tasks. Projects that stay on Redis need to do nothing.
+
+### Added
+
+- `jobs`: tasks on NATS JetStream with `NewJetStreamClient`, `NewJetStreamServer`,
+  `NewJetStreamScheduler`, `NewJetStreamInspector` and `JetStreamConfig`. They return
+  the same types as `NewClient` and the others, so only the constructors change. This
+  needs NATS 2.12 or later. The comment of each constructor says what differs from
+  Redis. Waiting tasks do not move from one to the other.
+- `jobs`: `ErrDuplicateTask` and `SkipRetry`. Code that used those of Asynq can stop
+  importing it.
+- `pubsub`: `NewNATSBroker`, with `NATSOptions`. It behaves like the Redis broker, and
+  delivers at most once.
+- `natsx`: `Connect`, `Config`, `ConfigFromEnv`, `Ping` and `Close` for a NATS
+  connection that comes back by itself, and `Token`, `ParseToken` and `MaxSubject` to
+  write any text as a part of a subject.
+- `natsx/natstest`: `RunServer` starts a NATS server inside a test.
+
+### Changed
+
+- `pubsub`: the counters of every broker have the part of the topic before the first
+  colon as their `topic`. Topics hold ids, and a counter for each of them grew until
+  the restart. A dashboard on `pubsub_published_total{topic="session:42"}` has to use
+  `topic="session"`.
+- `jobs`: when `TaskID` refuses a task, the error is `ErrDuplicateTask` too, as with
+  `Unique`. It still is `asynq.ErrTaskIDConflict`.
+
+## v0.6.0
+
+Callers with a string subject, short-lived tokens between services, and grants over a
+tree of organizations.
+
+### Added
+
+- `auth`: `Principal` says who is calling, with a subject such as `user:1` or
+  `svc:billing`, an org, an `OrgScope` and permissions. `WithPrincipal`,
+  `PrincipalFrom` and `MustPrincipal` carry it in a context.
+- `auth`: `Verifier` turns a token into a principal. `NewJWKSVerifier` checks tokens
+  against a key set (EdDSA, ES256, RS256), `LegacyVerifier` wraps a `TokenService`, and
+  `Chain` tries several.
+- `auth`: `NewSigner` and `NewKeySet` issue EdDSA tokens and serve the public keys, with
+  `SignRequest`, `GenerateEd25519Key` and `ParsePrivateKeyPEM`.
+- `auth/authtest`: a signer and a verifier for tests.
+- `middleware`: `Authenticate` and `OptionalAuthenticate` for principals. `RequirePerm`,
+  `RequireAnyPerm` and `RequireService` gate a route, and `CheckPerm`, `CheckAnyPerm` and
+  `CheckService` a resolver.
+- `middleware`: `RequireAuthzPrincipal` and `ResolvePrincipalDomain` take the tenant from
+  the token. `DomainFrom` gives a handler the tenant that was checked. `WithClaims`
+  attaches claims for code that validates the token itself.
+- `authz`: with `WithAncestors` a role granted in a domain is valid in those below it.
+  `Tree` holds the parents, and `ExactDomain` is a grant for one domain only.
+- `authz`: audit entries have the caller as `Subject`, and the `Domain`. `WithActor` names
+  the caller in jobs and command line tools.
+
+### Changed
+
+- `middleware`: `ResolveDomain`, and so `RequireAuthz`, uses the `X-Tenant` header of
+  ADMIN callers only, as its comment said. Before, it used that of every caller.
+  Now everyone else gets the `PartyID` of the token. A project that relied on the header
+  for other roles has to issue a token for that tenant, or use principals with the org
+  scope `subtree`.
+- `auth`: the error of `ValidateToken` for an expired token is `ErrTokenExpired` as well
+  as `ErrInvalidToken`.
+
+### Deprecated
+
+- `authz`: `AuditLogEntry.UserID`. Use `Subject`.
+
+## v0.5.0
+
+- `auth`: claims may have a `Scope`, for a token that stands for one object.
+- `pubsub`: publishing on the in-process broker no longer panics when a subscriber
+  leaves at the same moment.
+
+## v0.4.0
+
+- `auth`: an access token may name its actor, who acts for the user.
+
+## v0.3.0
+
+- `pubsub`: a Redis broker.
+
+## v0.2.0
+
+- `jobs`: background tasks on Redis, through Asynq.
+
+## v0.1.0
+
+- `auth`, `authz`, `metric`, `middleware`, `pubsub` and `util`.
