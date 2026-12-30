@@ -10,9 +10,9 @@ go mod tidy
 ```
 
 No merge. The API is stable and SemVer'd; breaking changes bump the major and
-are called out in the runtime CHANGELOG. `ix add` and `ix upgrade` do it for you
-when a block needs a newer runtime than `go.mod` has. They take the version the
-block asks for, and never lower a newer one.
+are called out in the [runtime changelog](../runtime/CHANGELOG.md). `ix add` and
+`ix upgrade` do it for you when a block needs a newer runtime than `go.mod` has.
+They take the version the block asks for, and never lower a newer one.
 
 ## 2. Vendored blocks — 3-way merge
 

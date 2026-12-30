@@ -51,7 +51,7 @@ ix doctor            verify toolchain + detect drift
 The framework works end-to-end:
 
 - The runtime module (`util`, `metric`, `pubsub`, `auth`, `authz`, `middleware`,
-  `jobs`) builds, vets clean, and passes hermetic tests.
+  `jobs`, `natsx`) builds, vets clean, and passes hermetic tests.
 - `ix init` scaffolds a runnable chi + gqlgen server, and `ix add` vendors blocks
   (rendering templates, applying anchor patches, recording `.ix/baseline/` copies
   for future merges).
