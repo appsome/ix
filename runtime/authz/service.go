@@ -6,6 +6,8 @@ import (
 	_ "embed"
 	"errors"
 	"fmt"
+	"slices"
+	"strings"
 
 	sqladapter "github.com/Blank-Xu/sql-adapter"
 	psqlwatcher "github.com/IguteChung/casbin-psql-watcher"
@@ -79,8 +81,9 @@ func WithWatcher(w PolicyWatcher) Option {
 }
 
 // WithAncestors makes a role granted in a domain valid in the domains below it.
-// ancestors returns the domains above the given one; Tree.Ancestors fits. It is
-// called on every check, so a changed tree is in force at once.
+// ancestors returns the domains above the given one, always in the same order;
+// Tree.Ancestors fits. It is called on every check, so a changed tree is in force
+// at once.
 //
 // With this option a role granted in CrossTenantDomain is valid in every
 // domain but "", and one granted in ExactDomain(d) in d and not below. Without it a
@@ -231,11 +234,24 @@ func (s *Service) Enforce(ctx context.Context, sub Subject, dom Domain, obj Reso
 		return false, nil
 	}
 
-	allowed, err := s.enforcer.Enforce(string(sub), string(dom), string(obj), string(act), DefaultCondition)
-	if err != nil {
-		return false, fmt.Errorf("authz: enforce failed: %w", err)
+	// The enforcer asks for the ancestors once per role. When they change in
+	// between, the answer may mix two trees and be one that neither gives.
+	// shortcut: ancestors that change and are the same again within one check go
+	// unnoticed; compare a version of the tree if domains ever move that fast.
+	for range 10 {
+		var before []string
+		if s.ancestors != nil {
+			before = s.ancestors(string(dom))
+		}
+		allowed, err := s.enforcer.Enforce(string(sub), string(dom), string(obj), string(act), DefaultCondition)
+		if err != nil {
+			return false, fmt.Errorf("authz: enforce failed: %w", err)
+		}
+		if s.ancestors == nil || slices.Equal(before, s.ancestors(string(dom))) {
+			return allowed, nil
+		}
 	}
-	return allowed, nil
+	return false, fmt.Errorf("authz: enforce failed: the ancestors of %q are different at every call", dom)
 }
 
 // AddPolicy inserts a `p` row. Condition defaults to DefaultCondition and
@@ -340,7 +356,8 @@ func (s *Service) ListPolicies() ([]PolicyRow, error) {
 
 // GetRolesForUser returns the roles assigned to user within domain. An empty
 // domain falls back to Casbin's no-domain lookup (every role for the user).
-// Roles that WithAncestors makes valid from another domain are not listed.
+// Roles that WithAncestors makes valid from another domain are not listed, nor
+// are the ones granted in ExactDomain(domain): ask for that domain as well.
 func (s *Service) GetRolesForUser(user Subject, domain Domain) ([]Subject, error) {
 	if s == nil || s.enforcer == nil {
 		return nil, errors.New("authz: enforcer is not initialised")
@@ -397,15 +414,13 @@ func (s *Service) audit(ctx context.Context, action, entityType, entityID string
 	if s.auditor == nil {
 		return
 	}
-	subject := ActorFrom(ctx)
 	_ = s.auditor.CreateAuditLog(ctx, AuditLogEntry{
-		UserID:     numericUserID(subject),
 		Action:     action,
 		EntityType: entityType,
 		EntityID:   entityID,
 		Changes:    changes,
-		Subject:    subject,
-		Domain:     string(domain),
+		Subject:    ActorFrom(ctx),
+		Domain:     strings.TrimSuffix(string(domain), exactSuffix),
 	})
 }
 
