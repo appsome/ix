@@ -26,9 +26,10 @@ Every task runs at least once, so a handler must cope with running twice.
 | `NATS_PREFIX` | first part of every subject; `<app>` by default. Deployments that share a NATS need different ones |
 | `JOBS_REPLICAS` | how many servers of a NATS cluster keep every task; 1 by default, 3 to survive the loss of one |
 
-On NATS the tasks are in one stream, `<NATS_PREFIX>_jobs`, on the subjects
-`<NATS_PREFIX>.jobs.>`. The application creates it, so its user needs the JetStream
-API (`$JS.API.>`) and those subjects.
+On NATS the tasks are in one stream, `<NATS_PREFIX>%2Ejobs`, on the subjects
+`<NATS_PREFIX>.jobs.>`. (`%2E` is a dot, which the name of a stream cannot have.) The
+application creates it, so its user needs the JetStream API (`$JS.API.>`) and those
+subjects.
 
 ## What is different on NATS
 
@@ -39,7 +40,7 @@ API (`$JS.API.>`) and those subjects.
 | `@every 15m` | from the start of the scheduler | at :00, :15, :30 and :45 |
 | Delayed tasks | up to 5 seconds late | up to 1 second late |
 | Queues with weights | share all workers | each has its own part of the workers |
-| Size of a task | 512 MB | `max_payload` of the server, 1 MB by default |
+| Size of a task | 512 MB | `max_payload` of the server less 16 KB; 1 MB by default |
 | Dashboard | counts processed and failed tasks | does not |
 
 ## Moving from Redis to NATS
