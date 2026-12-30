@@ -105,7 +105,7 @@ func (b *RedisBroker) run(ctx context.Context) {
 				return
 			}
 			topic := strings.TrimPrefix(message.Channel, b.prefix)
-			received.WithLabelValues(topic).Inc()
+			count(received, topic)
 			b.local.deliver(topic, []byte(message.Payload))
 		}
 	}
@@ -130,7 +130,7 @@ func (b *RedisBroker) Publish(ctx context.Context, topic string, payload []byte)
 	if err := b.client.Publish(ctx, b.prefix+topic, payload).Err(); err != nil {
 		return fmt.Errorf("pubsub: redis publish %s: %w", topic, err)
 	}
-	published.WithLabelValues(topic).Inc()
+	count(published, topic)
 	return nil
 }
 
