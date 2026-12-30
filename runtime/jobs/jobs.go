@@ -1,21 +1,23 @@
-// Package jobs provides a small, opinionated wrapper around Asynq
-// (github.com/hibiken/asynq), a Redis-backed background task queue. It is the
+// Package jobs provides a small, opinionated background task queue on Redis
+// (through Asynq, github.com/hibiken/asynq) or on NATS JetStream. It is the
 // imported, versioned half of ix's jobs block (see ../../docs/DESIGN.md §2):
 // generated projects construct a Client to enqueue tasks, a Server to process
 // them, and an Inspector to monitor/manage them, while the block vendors only
-// the project-side wiring.
+// the project-side wiring. NewClient, NewServer, … use Redis; NewJetStreamClient,
+// NewJetStreamServer, … use NATS. What they return works the same way.
 //
-// Asynq guarantees at-least-once execution, so handlers MUST be idempotent.
-// Because Redis is a separate datastore from the project's Postgres database,
+// Both execute a task at least once, so handlers MUST be idempotent.
+// Because the queue is a separate datastore from the project's Postgres database,
 // callers that enqueue a task alongside a database write should enqueue only
 // AFTER the surrounding transaction commits — otherwise a worker can pick the
 // task up before the row it depends on is visible. This is the two-store
 // visibility race; ix's River alternative avoids it via transactional enqueue,
-// but Asynq cannot. The vendored wire.go documents the post-commit pattern.
+// but neither backend can. The vendored wire.go documents the post-commit pattern.
 package jobs
 
 import (
 	"context"
+	"errors"
 	"fmt"
 
 	"github.com/hibiken/asynq"
@@ -57,8 +59,14 @@ func (c RedisConfig) redisOpt() (asynq.RedisConnOpt, error) {
 // Client enqueues tasks. It is safe for concurrent use and should be long-lived
 // (one per process); Close it on shutdown.
 type Client struct {
-	inner *asynq.Client
+	inner interface { // *asynq.Client or *taskStream
+		EnqueueContext(ctx context.Context, task *asynq.Task, opts ...asynq.Option) (*asynq.TaskInfo, error)
+		Close() error
+	}
 }
+
+// ErrDuplicateTask is what Enqueue returns when TaskID or Unique refuses a task.
+var ErrDuplicateTask = asynq.ErrDuplicateTask
 
 // NewClient constructs a Client against the given Redis. The connection is
 // lazy, so this does not fail on an unreachable Redis; the first Enqueue does.
@@ -75,13 +83,16 @@ func NewClient(cfg RedisConfig) (*Client, error) {
 // task's info, whose ID and Queue identify it to the Inspector.
 func (c *Client) Enqueue(ctx context.Context, task *Task, opts ...Option) (*TaskInfo, error) {
 	info, err := c.inner.EnqueueContext(ctx, task.inner, asynqOpts(opts)...)
+	if errors.Is(err, asynq.ErrTaskIDConflict) {
+		err = fmt.Errorf("%w: %w", ErrDuplicateTask, err)
+	}
 	if err != nil {
 		return nil, fmt.Errorf("jobs: enqueue %q: %w", task.inner.Type(), err)
 	}
 	return &TaskInfo{inner: info}, nil
 }
 
-// Close releases the client's Redis connections.
+// Close releases the client's connections.
 func (c *Client) Close() error { return c.inner.Close() }
 
 // Task is a unit of work: a stable type name plus an opaque payload. The type

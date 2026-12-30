@@ -1,6 +1,7 @@
 package jobs
 
 import (
+	"errors"
 	"fmt"
 	"time"
 
@@ -24,8 +25,20 @@ func (i *TaskInfo) Queue() string { return i.inner.Queue }
 // state, and per-task actions (run-now, archive, delete). Construct one per
 // process; Close it on shutdown.
 type Inspector struct {
-	inner *asynq.Inspector
+	inner inspector
 }
+
+// inspector is asynqInspector or *jetStreamInspector.
+type inspector interface {
+	queues() ([]QueueStats, error)
+	list(queue string, state State, page, pageSize int) ([]*asynq.TaskInfo, error)
+	RunTask(queue, id string) error
+	ArchiveTask(queue, id string) error
+	DeleteTask(queue, id string) error
+	Close() error
+}
+
+type asynqInspector struct{ *asynq.Inspector }
 
 // NewInspector constructs an Inspector against the given Redis.
 func NewInspector(cfg RedisConfig) (*Inspector, error) {
@@ -33,10 +46,10 @@ func NewInspector(cfg RedisConfig) (*Inspector, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &Inspector{inner: asynq.NewInspector(opt)}, nil
+	return &Inspector{inner: asynqInspector{asynq.NewInspector(opt)}}, nil
 }
 
-// Close releases the inspector's Redis connections.
+// Close releases the inspector's connections.
 func (i *Inspector) Close() error { return i.inner.Close() }
 
 // QueueStats is a point-in-time snapshot of one queue's task counts by state,
@@ -57,14 +70,16 @@ type QueueStats struct {
 }
 
 // Queues returns one QueueStats per known queue, for the dashboard overview.
-func (i *Inspector) Queues() ([]QueueStats, error) {
-	names, err := i.inner.Queues()
+func (i *Inspector) Queues() ([]QueueStats, error) { return i.inner.queues() }
+
+func (i asynqInspector) queues() ([]QueueStats, error) {
+	names, err := i.Queues()
 	if err != nil {
 		return nil, fmt.Errorf("jobs: list queues: %w", err)
 	}
 	out := make([]QueueStats, 0, len(names))
 	for _, q := range names {
-		info, err := i.inner.GetQueueInfo(q)
+		info, err := i.GetQueueInfo(q)
 		if err != nil {
 			return nil, fmt.Errorf("jobs: queue info %q: %w", q, err)
 		}
@@ -121,28 +136,7 @@ func (i *Inspector) ListTasks(queue string, state State, page, pageSize int) ([]
 	if pageSize < 1 {
 		pageSize = 50
 	}
-	opts := []asynq.ListOption{asynq.PageSize(pageSize), asynq.Page(page)}
-
-	var (
-		infos []*asynq.TaskInfo
-		err   error
-	)
-	switch state {
-	case StateActive:
-		infos, err = i.inner.ListActiveTasks(queue, opts...)
-	case StatePending:
-		infos, err = i.inner.ListPendingTasks(queue, opts...)
-	case StateScheduled:
-		infos, err = i.inner.ListScheduledTasks(queue, opts...)
-	case StateRetry:
-		infos, err = i.inner.ListRetryTasks(queue, opts...)
-	case StateArchived:
-		infos, err = i.inner.ListArchivedTasks(queue, opts...)
-	case StateCompleted:
-		infos, err = i.inner.ListCompletedTasks(queue, opts...)
-	default:
-		return nil, fmt.Errorf("jobs: unknown task state %q", state)
-	}
+	infos, err := i.inner.list(queue, state, page, pageSize)
 	if err != nil {
 		return nil, fmt.Errorf("jobs: list %s tasks in %q: %w", state, queue, err)
 	}
@@ -167,6 +161,28 @@ func (i *Inspector) ListTasks(queue string, state State, page, pageSize int) ([]
 	}
 	return out, nil
 }
+
+func (i asynqInspector) list(queue string, state State, page, pageSize int) ([]*asynq.TaskInfo, error) {
+	opts := []asynq.ListOption{asynq.PageSize(pageSize), asynq.Page(page)}
+	switch state {
+	case StateActive:
+		return i.ListActiveTasks(queue, opts...)
+	case StatePending:
+		return i.ListPendingTasks(queue, opts...)
+	case StateScheduled:
+		return i.ListScheduledTasks(queue, opts...)
+	case StateRetry:
+		return i.ListRetryTasks(queue, opts...)
+	case StateArchived:
+		return i.ListArchivedTasks(queue, opts...)
+	case StateCompleted:
+		return i.ListCompletedTasks(queue, opts...)
+	default:
+		return nil, errUnknownState
+	}
+}
+
+var errUnknownState = errors.New("unknown task state")
 
 // RunTask promotes a scheduled, retry, or archived task to run immediately.
 func (i *Inspector) RunTask(queue, id string) error {

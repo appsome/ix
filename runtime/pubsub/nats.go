@@ -5,7 +5,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"net/url"
 	"strings"
 	"sync"
 	"time"
@@ -92,24 +91,9 @@ func (b *NATSBroker) listen(ctx context.Context) error {
 	return nil
 }
 
-// maxSubject keeps a subject well below the 4096 bytes of a protocol line. The
-// server cuts the connection of a client that sends more, and Publish would not
-// report it.
-const maxSubject = 2048
-
-// subject puts topic in one token that topicOf can read back, so two topics
-// never share a subject. A dot would start another token.
-func (b *NATSBroker) subject(topic string) string {
-	return b.prefix + strings.ReplaceAll(url.QueryEscape(topic), ".", "%2E")
-}
-
-func (b *NATSBroker) topicOf(subject string) (string, error) {
-	return url.QueryUnescape(strings.TrimPrefix(subject, b.prefix))
-}
-
 // receive hands a message to the local subscribers of its topic.
 func (b *NATSBroker) receive(message *nats.Msg) {
-	topic, err := b.topicOf(message.Subject)
+	topic, err := natsx.ParseToken(strings.TrimPrefix(message.Subject, b.prefix))
 	if err != nil {
 		return // not from a broker
 	}
@@ -138,9 +122,9 @@ func (b *NATSBroker) Publish(ctx context.Context, topic string, payload []byte) 
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	subject := b.subject(topic)
-	if topic == "" || len(subject) > maxSubject {
-		return fmt.Errorf("pubsub: nats topic is empty or too long (subject of %d bytes, at most %d)", len(subject), maxSubject)
+	subject := b.prefix + natsx.Token(topic)
+	if topic == "" || len(subject) > natsx.MaxSubject {
+		return fmt.Errorf("pubsub: nats topic is empty or too long (subject of %d bytes, at most %d)", len(subject), natsx.MaxSubject)
 	}
 	if err := b.conn.Publish(subject, payload); err != nil {
 		return fmt.Errorf("pubsub: nats publish %s: %w", topic, err)
