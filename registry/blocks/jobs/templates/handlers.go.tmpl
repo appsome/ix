@@ -13,7 +13,7 @@ import (
 )
 
 // Task type names. Keep these stable: they route enqueued tasks to handlers and
-// are persisted in Redis, so renaming one strands in-flight tasks.
+// are persisted in the queue, so renaming one strands in-flight tasks.
 const (
 	TaskExamplePing = "example:ping"
 )
@@ -33,7 +33,7 @@ func RegisterSchedules(sched *jobs.Scheduler) {
 	}
 }
 
-// handlePing is the example handler. Handlers MUST be idempotent: Asynq may
+// handlePing is the example handler. Handlers MUST be idempotent: the queue may
 // deliver the same task more than once. Decode the payload, do the work, return
 // nil on success or an error to trigger a retry.
 func handlePing(ctx context.Context, task *jobs.Task) error {

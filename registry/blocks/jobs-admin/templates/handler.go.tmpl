@@ -4,14 +4,16 @@
 // actions — that the admin-svelte jobs dashboard consumes.
 //
 // The jobs-admin block patches the API's router (the ix:routes anchor in
-// internal/api/server/server.go) to mount MustHandler at /admin/jobs. Wrap the
-// mount with your auth/authz middleware — the patch leaves a comment where.
+// internal/api/server/server.go) to mount MustHandler at /admin/jobs, behind Closed
+// until you put your auth/authz middleware there.
 package jobsadmin
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
+	"net/url"
 	"strconv"
 
 	"github.com/go-chi/chi/v5"
@@ -19,10 +21,17 @@ import (
 	"{{.Module}}/internal/jobs"
 )
 
-// MustHandler is Handler with an Inspector built from the environment
-// (REDIS_URL / REDIS_ADDR / REDIS_PASSWORD / REDIS_DB — the same vars the
-// worker reads). It panics when the Redis config cannot be parsed, surfacing
-// the problem at server construction rather than on the first request. The
+// Closed is a middleware that refuses every request. It stands where your own
+// belongs: whoever gets past it can read, run and delete every task.
+func Closed(http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		writeErr(w, http.StatusForbidden, errors.New("replace jobsadmin.Closed in internal/api/server/server.go with your admin auth middleware"))
+	})
+}
+
+// MustHandler is Handler with an Inspector built from the environment, with the
+// same vars the worker reads. It panics when the config is wrong, or NATS cannot be
+// reached, surfacing the problem at server construction rather than on the first request. The
 // Inspector lives for the process; there is nothing to close before exit.
 func MustHandler() http.Handler {
 	insp, err := jobs.NewInspector()
@@ -64,7 +73,7 @@ func (h *handler) listQueues(w http.ResponseWriter, r *http.Request) {
 // listTasks returns tasks in a queue for the requested ?state (default
 // pending), paginated via ?page and ?pageSize.
 func (h *handler) listTasks(w http.ResponseWriter, r *http.Request) {
-	queue := chi.URLParam(r, "queue")
+	queue := param(r, "queue")
 	state := jobs.State(defaultStr(r.URL.Query().Get("state"), "pending"))
 	page := atoiDefault(r.URL.Query().Get("page"), 1)
 	pageSize := atoiDefault(r.URL.Query().Get("pageSize"), 50)
@@ -78,19 +87,29 @@ func (h *handler) listTasks(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *handler) runTask(w http.ResponseWriter, r *http.Request) {
-	h.act(w, h.insp.RunTask(chi.URLParam(r, "queue"), chi.URLParam(r, "id")))
+	h.act(w, h.insp.RunTask(param(r, "queue"), param(r, "id")))
 }
 
 func (h *handler) archiveTask(w http.ResponseWriter, r *http.Request) {
-	h.act(w, h.insp.ArchiveTask(chi.URLParam(r, "queue"), chi.URLParam(r, "id")))
+	h.act(w, h.insp.ArchiveTask(param(r, "queue"), param(r, "id")))
 }
 
 func (h *handler) deleteTask(w http.ResponseWriter, r *http.Request) {
-	h.act(w, h.insp.DeleteTask(chi.URLParam(r, "queue"), chi.URLParam(r, "id")))
+	h.act(w, h.insp.DeleteTask(param(r, "queue"), param(r, "id")))
+}
+
+// param is a part of the path as the caller meant it. chi cuts it from RawPath, which
+// is still encoded, or from Path, which is not, when net/http leaves RawPath empty.
+func param(r *http.Request, name string) string {
+	v := chi.URLParam(r, name)
+	if r.URL.RawPath != "" {
+		v, _ = url.PathUnescape(v) // net/http has refused a wrong encoding
+	}
+	return v
 }
 
 // act maps a management call's error to a response: 204 on success, 502 on
-// failure (the inspector talks to Redis, so failures are upstream).
+// failure (the inspector talks to Redis or NATS, so failures are upstream).
 func (h *handler) act(w http.ResponseWriter, err error) {
 	if err != nil {
 		writeErr(w, http.StatusBadGateway, err)

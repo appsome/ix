@@ -11,9 +11,9 @@
 # page lives in). It does not embed asynqmon — the dashboard is a page you own,
 # consistent with the rest of the admin.
 name: jobs-admin
-version: 0.1.1
+version: 0.2.0
 category: frontend
-summary: Optional admin dashboard to monitor/manage Asynq jobs (queue stats, retry/archive/delete).
+summary: Optional admin dashboard to monitor/manage background jobs (queue stats, retry/archive/delete).
 
 requires:
   - jobs
@@ -21,7 +21,7 @@ requires:
 
 runtime:
   module: github.com/appsome/ix/runtime
-  version: v0.2.0
+  version: v0.7.0
   packages: [jobs]
 
 vars:
@@ -36,18 +36,19 @@ files:
 patches:
   # Mount the admin API at the ix:routes anchor graphql-server ships inside
   # server.New (r in scope). MustHandler builds its own Inspector from the
-  # REDIS_* env, so nothing needs threading through from main(). Projects
+  # environment, so nothing needs threading through from main(). Projects
   # scaffolded before graphql-server 0.2.0 lack the anchor — run
   # `ix upgrade graphql-server`, then re-run `ix add jobs-admin` (idempotent)
   # to apply the patch.
   - file: internal/api/server/server.go
     anchor: "// ix:routes"
+    present: 'Mount("/admin/jobs"'
     imports:
       - "{{.Module}}/internal/jobsadmin"
     insert: |
-      // Jobs admin API for the /jobs dashboard. Wrap with your admin auth
-      // middleware, e.g. r.With(adminAuth).Mount(...).
-      r.Mount("/admin/jobs", jobsadmin.MustHandler())
+      // Jobs admin API for the /jobs dashboard. Replace Closed, which refuses every
+      // request, with your admin auth middleware.
+      r.With(jobsadmin.Closed).Mount("/admin/jobs", jobsadmin.MustHandler())
   # Add a Jobs link to the admin sidebar nav.
   - file: web/src/routes/(admin)/+layout.svelte
     anchor: "<!-- Per-entity links land here as you run `ix add entity --frontend`. -->"
@@ -58,4 +59,9 @@ patches:
 hooks:
   post_add:
     - "go mod tidy"
-    - "echo 'Jobs admin added: API mounted at /admin/jobs (internal/api/server/server.go — wrap it with your admin auth middleware), dashboard at /jobs. Dev proxy for /admin ships with admin-svelte. If the mount patch reported a missing anchor, run `ix upgrade graphql-server admin-svelte`, then `ix add jobs-admin` again.'"
+    - "echo 'Jobs admin added: API mounted at /admin/jobs and closed: put your admin auth middleware in the place of jobsadmin.Closed in internal/api/server/server.go, dashboard at /jobs. Dev proxy for /admin ships with admin-svelte. If the mount patch reported a missing anchor, run `ix upgrade graphql-server admin-svelte`, then `ix add jobs-admin` again.'"
+  # The patch leaves the line of a project from before 0.2.0 as it is: open.
+  post_upgrade:
+    - >-
+      if grep -qs '^.r.Mount("/admin/jobs"' internal/api/server/server.go;
+      then echo 'WARNING: whoever reaches the API can read, run and delete your tasks. In internal/api/server/server.go put your admin auth middleware before that Mount: r.With(yours).Mount("/admin/jobs", ...)'; fi

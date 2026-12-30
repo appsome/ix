@@ -1,24 +1,61 @@
 // Package jobs vendors the project-side wiring for ix's jobs block. The
-// Asynq-backed client/server/scheduler/inspector logic lives in the imported
-// runtime module; this file is the single place {{.Module}} touches it, reads
-// the Redis config from the environment, and re-exports the surface the rest of
-// the project uses to enqueue and process background tasks.
+// client/server/scheduler/inspector logic lives in the imported runtime module;
+// this file is the single place {{.Module}} touches it, picks Redis or NATS from
+// the environment, and re-exports the surface the rest of the project uses to
+// enqueue and process background tasks.
 //
-// Asynq delivers at-least-once, so every handler you register MUST be
-// idempotent. Redis is a separate datastore from Postgres: when you enqueue a
+// Tasks are delivered at least once, so every handler you register MUST be
+// idempotent. The queue is a separate datastore from Postgres: when you enqueue a
 // task as part of an operation that also writes the database, enqueue only
 // AFTER that transaction commits, or a worker may run the task before the row
 // it depends on is visible. See EnqueueAfterCommit below for the pattern.
 package jobs
 
 import (
+	"cmp"
 	"context"
 	"database/sql"
+	"fmt"
 	"os"
 	"strconv"
 
 	runtimejobs "github.com/appsome/ix/runtime/jobs"
+	"github.com/appsome/ix/runtime/natsx"
 )
+
+// open picks where the tasks are: JOBS_BACKEND is "nats", or "redis", which is also
+// the default. Set the same for every process that enqueues or works.
+func open[T any](redis func(RedisConfig) (T, error), nats func(context.Context, JetStreamConfig) (T, error)) (none T, err error) {
+	switch backend := os.Getenv("JOBS_BACKEND"); backend {
+	case "", "redis":
+		return redis(RedisFromEnv())
+	case "nats":
+		cfg, err := JetStreamFromEnv()
+		if err != nil {
+			return none, err
+		}
+		return nats(context.Background(), cfg)
+	default:
+		return none, fmt.Errorf("jobs: JOBS_BACKEND is %q, want redis or nats", backend)
+	}
+}
+
+// JetStreamFromEnv builds the NATS config from the environment: NATS_URL and the
+// other NATS_* vars of natsx.ConfigFromEnv, NATS_PREFIX, which separates deployments
+// that share a NATS, and JOBS_REPLICAS, how many servers of a NATS cluster keep every
+// task (default 1). A process that starts applies its number to all tasks there are, so
+// a wrong one is an error.
+func JetStreamFromEnv() (JetStreamConfig, error) {
+	replicas, err := strconv.Atoi(cmp.Or(os.Getenv("JOBS_REPLICAS"), "1"))
+	if err != nil {
+		return JetStreamConfig{}, fmt.Errorf("jobs: JOBS_REPLICAS: %w", err)
+	}
+	return JetStreamConfig{
+		NATS:     natsx.ConfigFromEnv(),
+		Prefix:   cmp.Or(os.Getenv("NATS_PREFIX"), "{{.App}}") + ".jobs",
+		Replicas: replicas,
+	}, nil
+}
 
 // RedisFromEnv builds the Redis config from the environment. REDIS_URL wins if
 // set (redis://[:pass@]host:port/db); otherwise REDIS_ADDR (default
@@ -34,10 +71,10 @@ func RedisFromEnv() RedisConfig {
 	}
 }
 
-// NewClient constructs the enqueue client from the environment's Redis config.
-// Hold one per process and Close it on shutdown.
+// NewClient constructs the enqueue client from the environment. Hold one per
+// process and Close it on shutdown.
 func NewClient() (*Client, error) {
-	return runtimejobs.NewClient(RedisFromEnv())
+	return open(runtimejobs.NewClient, runtimejobs.NewJetStreamClient)
 }
 
 // NewServer constructs the worker server. Register handlers on it with Handle,
@@ -45,29 +82,31 @@ func NewClient() (*Client, error) {
 // JOBS_CONCURRENCY (default 10 via the runtime when 0).
 func NewServer() (*Server, error) {
 	concurrency, _ := strconv.Atoi(os.Getenv("JOBS_CONCURRENCY"))
-	return runtimejobs.NewServer(Config{
-		Redis:       RedisFromEnv(),
-		Concurrency: concurrency,
+	return open(func(cfg RedisConfig) (*Server, error) {
+		return runtimejobs.NewServer(Config{Redis: cfg, Concurrency: concurrency})
+	}, func(ctx context.Context, cfg JetStreamConfig) (*Server, error) {
+		cfg.Concurrency = concurrency
+		return runtimejobs.NewJetStreamServer(ctx, cfg)
 	})
 }
 
-// NewScheduler constructs the cron scheduler. Run exactly one per cluster.
+// NewScheduler constructs the cron scheduler. On Redis run exactly one per cluster;
+// on NATS every replica can run one.
 func NewScheduler() (*Scheduler, error) {
-	return runtimejobs.NewScheduler(RedisFromEnv())
+	return open(runtimejobs.NewScheduler, runtimejobs.NewJetStreamScheduler)
 }
 
 // NewInspector constructs a read/management inspector over the queues, used by
 // the optional admin interface. Close it on shutdown.
 func NewInspector() (*Inspector, error) {
-	return runtimejobs.NewInspector(RedisFromEnv())
+	return open(runtimejobs.NewInspector, runtimejobs.NewJetStreamInspector)
 }
 
 // EnqueueAfterCommit enqueues task inside the same logical operation as a
 // database write while sidestepping the two-store visibility race: it runs fn
 // (your DB work) in a transaction, commits, and only then enqueues. If fn or
 // the commit fails nothing is enqueued; if the enqueue fails after commit the
-// DB change stands and the error is returned for the caller to log/retry. This
-// is the Asynq-safe analogue of River's transactional enqueue.
+// DB change stands and the error is returned for the caller to log/retry.
 func EnqueueAfterCommit(ctx context.Context, db *sql.DB, c *Client, task *Task, fn func(*sql.Tx) error, opts ...Option) error {
 	tx, err := db.BeginTx(ctx, nil)
 	if err != nil {
@@ -123,6 +162,16 @@ type Config = runtimejobs.Config
 
 // RedisConfig identifies the backing Redis.
 type RedisConfig = runtimejobs.RedisConfig
+
+// JetStreamConfig says where the tasks are on NATS.
+type JetStreamConfig = runtimejobs.JetStreamConfig
+
+// ErrDuplicateTask is what Enqueue returns when TaskID or Unique refuses a task.
+// A handler whose error wraps SkipRetry is not called again.
+var (
+	ErrDuplicateTask = runtimejobs.ErrDuplicateTask
+	SkipRetry        = runtimejobs.SkipRetry
+)
 
 // Task is a unit of background work.
 type Task = runtimejobs.Task

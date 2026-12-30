@@ -28,7 +28,8 @@ worker:
     tag: latest
     pullPolicy: IfNotPresent
   # Sets JOBS_SCHEDULER=1 so this deployment also enqueues recurring tasks.
-  # Keep replicaCount at 1 while true, or crons fire once per replica.
+  # With the tasks on Redis keep replicaCount at 1 while true, or crons fire once
+  # per replica. On NATS any number is fine.
   scheduler: true
   # Worker-only env, merged over the shared `env` below.
   env: {}
@@ -45,8 +46,9 @@ worker:
 # DB_HOST/DB_NAME/DB_USER/DB_PASS/DATABASE_URL keys.
 dbSecret: ""
 
-# To use NATS set env.NATS_URL below (nats://nats.nats:4222), and env.NATS_PREFIX
-# when staging and production share it. When it asks for a login, name here a Secret
+# To use NATS set env.NATS_URL below (nats://nats.nats:4222), env.NATS_PREFIX when
+# staging and production share it, and env.JOBS_BACKEND to nats to keep the tasks of
+# the jobs block there. When it asks for a login, name here a Secret
 # whose key user.creds holds the credentials. The api and the worker get it as a
 # file, and NATS_CREDS with its path.
 natsCredsSecret: ""

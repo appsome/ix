@@ -415,3 +415,36 @@ func TestUpgrade_RaisesRuntime(t *testing.T) {
 		}
 	}
 }
+
+// A project from before jobs-admin 0.2.0 serves its tasks to everybody.
+func TestUpgrade_WarnsOfOpenJobs(t *testing.T) {
+	b, err := LoadBlock("jobs-admin")
+	if err != nil {
+		t.Fatal(err)
+	}
+	b.Runtime = nil // no network
+	for mount, want := range map[string]bool{
+		`r.Mount("/admin/jobs", jobsadmin.MustHandler())`:                           true,
+		`r.With(mine).Mount("/admin/jobs", jobsadmin.MustHandler())`:                false,
+		"r.Group(func(r chi.Router) {\n\t\tr.Mount(\"/admin/jobs\", handler)\n\t})": false,
+	} {
+		root := t.TempDir()
+		path := filepath.Join(root, "internal/api/server/server.go")
+		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, []byte("package server\n\nfunc New() {\n\t// ix:routes\n\t"+mount+"\n}\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		lock := &Lockfile{Version: 1, Blocks: map[string]LockBlock{"jobs-admin": {Version: "0.1.1"}}}
+		warned := false
+		if _, err := Upgrade(root, DefaultManifest("example.com/app", false), lock, b, UpgradeOptions{RunHooks: true, Logf: func(format string, args ...any) {
+			warned = warned || strings.HasPrefix(fmt.Sprintf(format, args...), "WARNING")
+		}}); err != nil {
+			t.Fatal(err)
+		}
+		if warned != want {
+			t.Errorf("%s: warned %v, want %v", mount, warned, want)
+		}
+	}
+}
