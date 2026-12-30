@@ -5,6 +5,7 @@ package genvalidate
 import (
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -73,8 +74,21 @@ func TestValidate_Helm(t *testing.T) {
 	if out, err := runTool(p.root, "helm", "lint", chart); err != nil {
 		t.Errorf("helm lint failed:\n%s", out)
 	}
-	if out, err := runTool(p.root, "helm", "template", chart); err != nil {
+	out, err := runTool(p.root, "helm", "template", chart)
+	if err != nil {
 		t.Errorf("helm template failed to render:\n%s", out)
+	}
+	if strings.Contains(out, "nats") {
+		t.Errorf("the chart mentions NATS without natsCredsSecret:\n%s", out)
+	}
+	out, err = runTool(p.root, "helm", "template", chart, "--set", "natsCredsSecret=my-user,worker.enabled=true")
+	if err != nil {
+		t.Errorf("helm template failed to render with natsCredsSecret:\n%s", out)
+	}
+	for _, want := range []string{"value: /etc/nats/user.creds", "mountPath: /etc/nats", "secretName: my-user"} {
+		if n := strings.Count(out, want); n != 2 {
+			t.Errorf("%q is there %d times, want it in the api and in the worker:\n%s", want, n, out)
+		}
 	}
 }
 
@@ -87,6 +101,16 @@ func TestValidate_Compose(t *testing.T) {
 	out, err := runTool(p.root, "docker", "compose", "-f", "docker-compose.yml", "config", "-q")
 	if err != nil {
 		t.Errorf("docker compose config failed:\n%s", out)
+	}
+	// NATS starts only for a project that asks for it.
+	for profile, want := range map[string]bool{"none": false, "nats": true} {
+		out, err := runTool(p.root, "docker", "compose", "--profile", profile, "config", "--services")
+		if err != nil {
+			t.Errorf("docker compose config failed with profile %q:\n%s", profile, out)
+		}
+		if got := slices.Contains(strings.Fields(out), "nats"); got != want {
+			t.Errorf("profile %q: nats is there = %v, want %v:\n%s", profile, got, want, out)
+		}
 	}
 }
 
@@ -214,15 +238,97 @@ func TestValidate_GenerateAndBuild(t *testing.T) {
 		"internal/authz/tree_test.go":    authzTreeTest,
 		"internal/auth/optional_test.go": optionalAuthTest,
 		"cmd/admin-cli/role_test.go":     adminRoleTest,
+		"internal/pubsub/broker_test.go": pubsubTest,
 	} {
 		if err := os.WriteFile(filepath.Join(p.root, path), []byte(src), 0o644); err != nil {
 			t.Fatal(err)
 		}
 	}
-	if out, err := runTool(p.root, "go", "test", "./internal/authz/", "./internal/auth/", "./cmd/admin-cli/"); err != nil {
+	// -mod=mod: natstest needs a server that the project itself does not.
+	if out, err := runTool(p.root, "go", "test", "-mod=mod", "./internal/authz/", "./internal/auth/", "./cmd/admin-cli/", "./internal/pubsub/"); err != nil {
 		t.Errorf("tests failed on the generated project:\n%s", out)
 	}
 }
+
+// New takes NATS from the environment, unless the code asks for something else.
+const pubsubTest = `package pubsub
+
+import (
+	"context"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/appsome/ix/runtime/natsx/natstest"
+)
+
+func TestNewUsesNATS(t *testing.T) {
+	s := natstest.RunServer(t)
+	t.Setenv("NATS_URL", s.ClientURL())
+	ctx := context.Background()
+	open := func(opts Options) Broker {
+		b, err := New(ctx, opts)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return b
+	}
+	a := open(Options{DSN: "postgres://127.0.0.1:1/x"})
+	b := open(Options{Channels: []string{"topic"}, NATSPrefix: "widgets.pubsub"})
+	defer a.Close()
+	ch, err := b.Subscribe(ctx, "topic")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if err := a.Publish(ctx, "topic", []byte("hello")); err != nil {
+		t.Fatal(err)
+	}
+
+	select {
+	case got := <-ch:
+		if string(got) != "hello" {
+			t.Errorf("got %q", got)
+		}
+	case <-time.After(5 * time.Second):
+		t.Error("no payload from the other broker")
+	}
+	if err := b.Close(); err != nil {
+		t.Error(err)
+	}
+	if _, err := New(ctx, Options{NATSPrefix: "*"}); err == nil {
+		t.Error("a wildcard as prefix: no error")
+	}
+	for deadline := time.Now().Add(5 * time.Second); s.NumClients() != 1; time.Sleep(10 * time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatalf("%d connections, want only that of the broker still open", s.NumClients())
+		}
+	}
+}
+
+func TestNewWithoutItsServer(t *testing.T) {
+	t.Setenv("NATS_URL", "nats://127.0.0.1:1")
+	ctx := context.Background()
+	const dsn = "postgres://127.0.0.1:1/x"
+	if _, err := New(ctx, Options{DSN: dsn}); err == nil || !strings.Contains(err.Error(), "natsx:") {
+		t.Errorf("NATS: err = %v", err)
+	}
+	if _, err := New(ctx, Options{DSN: dsn, RedisURL: "redis://127.0.0.1:1"}); err == nil || !strings.Contains(err.Error(), "redis ping") {
+		t.Errorf("Redis: err = %v", err)
+	}
+	// Postgres waits for its database, where NATS would have failed at once.
+	returned := make(chan error, 1)
+	go func() {
+		_, err := New(ctx, Options{DSN: dsn, Channels: []string{"topic"}})
+		returned <- err
+	}()
+	select {
+	case err := <-returned:
+		t.Errorf("Postgres: did not wait, err = %v", err)
+	case <-time.After(500 * time.Millisecond):
+	}
+}
+`
 
 // The audit log names the caller of a request behind OptionalAuthMiddleware.
 const optionalAuthTest = `package auth

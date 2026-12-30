@@ -45,6 +45,11 @@ worker:
 # DB_HOST/DB_NAME/DB_USER/DB_PASS/DATABASE_URL keys.
 dbSecret: ""
 
+# To use NATS set env.NATS_URL below (nats://nats.nats:4222) and, when it asks for
+# a login, name here a Secret whose key user.creds holds the credentials. The api
+# and the worker get it as a file, and NATS_CREDS with its path.
+natsCredsSecret: ""
+
 env:
   SSL_MODE: require
   REST_PORT: "8080"

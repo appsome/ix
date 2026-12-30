@@ -5,7 +5,7 @@
 # app name; the template bodies are `raw` because they are themselves Helm (Go)
 # templates and must not pass through ix's renderer.
 name: helm
-version: 0.2.0
+version: 0.3.0
 category: infra
 summary: "Helm chart: api Deployment/Service/Ingress/HPA, migrations hook, optional jobs worker."
 

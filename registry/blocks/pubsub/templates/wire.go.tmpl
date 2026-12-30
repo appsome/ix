@@ -1,43 +1,82 @@
 // Package pubsub vendors the project-side wiring for ix's pubsub block. The
-// in-process, Postgres LISTEN/NOTIFY and Redis broker logic lives in the
+// in-process, Postgres LISTEN/NOTIFY, Redis and NATS broker logic lives in the
 // imported runtime module; this file is the single place {{.Module}}
 // constructs a broker and re-exports the Broker surface the Subscription
 // resolvers depend on.
 package pubsub
 
 import (
+	"cmp"
 	"context"
 
+	"github.com/appsome/ix/runtime/natsx"
 	runtimepubsub "github.com/appsome/ix/runtime/pubsub"
 )
 
-// Options picks {{.Module}}'s broker: Redis when RedisURL is set, Postgres
-// LISTEN/NOTIFY when DSN is set, in-process otherwise. Only Redis and
-// Postgres reach subscribers in sibling processes.
+// Options picks {{.Module}}'s broker, the first that applies: Redis when
+// RedisURL is set, Postgres LISTEN/NOTIFY when DSN and Channels are set, NATS when
+// the environment has NATS_URL, Postgres when DSN is set, in-process otherwise.
+// The in-process one does not reach subscribers in sibling processes, and a
+// Postgres one without Channels reaches none at all.
 type Options struct {
 	// RedisURL is redis://[:password@]host:port[/db] or rediss:// for TLS.
 	RedisURL string
 	// RedisPrefix namespaces the Redis channels per deployment.
 	RedisPrefix string
-	// DSN is the Postgres to LISTEN on when RedisURL is empty.
+	// NATSPrefix namespaces the NATS subjects per deployment.
+	// "" uses "{{.App}}.pubsub".
+	NATSPrefix string
+	// DSN is the Postgres to LISTEN on.
 	DSN string
-	// Channels are the topics a Postgres broker LISTENs on; Redis needs none.
+	// Channels are the topics a Postgres broker LISTENs on; Redis and NATS need
+	// none.
 	Channels []string
 }
 
-// New returns a broker for {{.Module}} per opts. A Redis or Postgres broker
-// that cannot connect is an error, never a silent in-process fallback. The
-// broker runs until ctx is cancelled; callers Close it on shutdown.
+// New returns a broker for {{.Module}} per opts. A Redis or NATS broker that
+// cannot connect is an error, and a Postgres one with Channels waits for the
+// database; neither falls back to in-process. The broker runs until ctx is
+// cancelled; callers Close it on shutdown.
 func New(ctx context.Context, opts Options) (Broker, error) {
+	natsConfig := natsx.ConfigFromEnv()
 	switch {
 	case opts.RedisURL != "":
 		return runtimepubsub.NewRedisBroker(ctx, runtimepubsub.RedisOptions{URL: opts.RedisURL, Prefix: opts.RedisPrefix})
+	case natsConfig.URL != "" && (opts.DSN == "" || len(opts.Channels) == 0):
+		return newNATSBroker(ctx, natsConfig, cmp.Or(opts.NATSPrefix, "{{.App}}.pubsub"))
 	case opts.DSN != "":
 		// 0/0 reconnect bounds use the runtime defaults (10s/1m).
 		return runtimepubsub.NewPostgresBroker(ctx, opts.DSN, opts.Channels, 0, 0)
 	default:
 		return runtimepubsub.NewInProcessBroker(), nil
 	}
+}
+
+// natsBroker closes the connection that was opened for it. It does not name the
+// connection's type: nats.go would become a direct dependency, and "go mod tidy"
+// would take a newer version than the runtime is tested with.
+type natsBroker struct {
+	*runtimepubsub.NATSBroker
+	closeConn func()
+}
+
+func newNATSBroker(ctx context.Context, cfg natsx.Config, prefix string) (Broker, error) {
+	conn, err := natsx.Connect(ctx, cfg)
+	if err != nil {
+		return nil, err
+	}
+	broker, err := runtimepubsub.NewNATSBroker(ctx, runtimepubsub.NATSOptions{Conn: conn, Prefix: prefix})
+	if err != nil {
+		natsx.Close(conn)
+		return nil, err
+	}
+	return natsBroker{broker, func() { natsx.Close(conn) }}, nil
+}
+
+func (b natsBroker) Close() error {
+	err := b.NATSBroker.Close()
+	b.closeConn()
+	return err
 }
 
 // NewBroker is New with a Postgres DSN and channels only, the block's 0.1

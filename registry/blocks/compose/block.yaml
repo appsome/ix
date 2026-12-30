@@ -1,8 +1,8 @@
 # Local dev stack (docs/DESIGN.md §8): Postgres (+PostGIS when enabled), the api
-# service, and a one-shot Atlas migrations job. Templatized and trimmed to the
-# ix default service set.
+# service, and a one-shot Atlas migrations job. NATS starts with the profile
+# "nats" only. Templatized and trimmed to the ix default service set.
 name: compose
-version: 0.1.2
+version: 0.2.0
 category: infra
 summary: "docker-compose: postgres(+postgis), api service, one-shot migrations."
 
