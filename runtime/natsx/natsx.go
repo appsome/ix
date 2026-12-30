@@ -146,3 +146,17 @@ func Close(nc *nats.Conn) {
 		time.Sleep(5 * time.Millisecond)
 	}
 }
+
+// MaxSubject keeps a subject well below the 4096 bytes of a protocol line. The
+// server cuts the connection of a client that sends more, and a publish on core
+// NATS would not report it.
+const MaxSubject = 2048
+
+// Token writes any text as one token of a subject, or as the name of a consumer.
+// Two texts never give the same token, and ParseToken reads it back.
+func Token(s string) string {
+	return strings.ReplaceAll(url.QueryEscape(s), ".", "%2E") // a dot starts another token
+}
+
+// ParseToken reads what Token wrote.
+func ParseToken(token string) (string, error) { return url.QueryUnescape(token) }
