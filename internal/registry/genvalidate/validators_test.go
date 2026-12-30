@@ -235,17 +235,20 @@ func TestValidate_GenerateAndBuild(t *testing.T) {
 
 	// 5. the vendored code does what the READMEs of its blocks say.
 	for path, src := range map[string]string{
-		"internal/authz/tree_test.go":    authzTreeTest,
-		"internal/auth/optional_test.go": optionalAuthTest,
-		"cmd/admin-cli/role_test.go":     adminRoleTest,
-		"internal/pubsub/broker_test.go": pubsubTest,
+		"internal/authz/tree_test.go":      authzTreeTest,
+		"internal/auth/optional_test.go":   optionalAuthTest,
+		"cmd/admin-cli/role_test.go":       adminRoleTest,
+		"internal/pubsub/broker_test.go":   pubsubTest,
+		"internal/jobs/backend_test.go":    jobsTest,
+		"internal/jobsadmin/api_test.go":   jobsAdminTest,
+		"internal/api/server/jobs_test.go": jobsClosedTest,
 	} {
 		if err := os.WriteFile(filepath.Join(p.root, path), []byte(src), 0o644); err != nil {
 			t.Fatal(err)
 		}
 	}
 	// -mod=mod: natstest needs a server that the project itself does not.
-	if out, err := runTool(p.root, "go", "test", "-mod=mod", "./internal/authz/", "./internal/auth/", "./cmd/admin-cli/", "./internal/pubsub/"); err != nil {
+	if out, err := runTool(p.root, "go", "test", "-mod=mod", "./internal/authz/", "./internal/auth/", "./cmd/admin-cli/", "./internal/pubsub/", "./internal/jobs/", "./internal/jobsadmin/", "./internal/api/server/"); err != nil {
 		t.Errorf("tests failed on the generated project:\n%s", out)
 	}
 }
@@ -336,6 +339,192 @@ func TestNewWithoutItsServer(t *testing.T) {
 	case err := <-returned:
 		t.Errorf("Postgres: did not wait, err = %v", err)
 	case <-time.After(500 * time.Millisecond):
+	}
+}
+`
+
+// JOBS_BACKEND decides where the client puts a task and where the worker looks.
+const jobsTest = `package jobs
+
+import (
+	"context"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/alicebob/miniredis/v2"
+	"github.com/appsome/ix/runtime/natsx/natstest"
+)
+
+func TestBackends(t *testing.T) {
+	t.Setenv("REDIS_ADDR", miniredis.RunT(t).Addr())
+	t.Setenv("NATS_URL", natstest.RunServer(t).ClientURL())
+	open := func(backend, prefix string) (*Client, *Inspector) {
+		t.Setenv("JOBS_BACKEND", backend)
+		t.Setenv("NATS_PREFIX", prefix)
+		c, err := NewClient()
+		if err != nil {
+			t.Fatal(err)
+		}
+		i, err := NewInspector()
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { c.Close(); i.Close() })
+		return c, i
+	}
+	waiting := func(i *Inspector) int {
+		tasks, _ := i.ListTasks("default", StateScheduled, 1, 50)
+		return len(tasks)
+	}
+	redis, inRedis := open("", "")
+	nats, inNATS := open("nats", "")
+	_, inWidgets := open("nats", "widgets")
+	_, inStaging := open("nats", "staging")
+	ctx := context.Background()
+	if _, err := redis.Enqueue(ctx, NewTask("x", nil), Delay(time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	for range 2 {
+		if _, err := nats.Enqueue(ctx, NewTask("x", nil), Delay(time.Hour)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if r, n, w, s := waiting(inRedis), waiting(inNATS), waiting(inWidgets), waiting(inStaging); r != 1 || n != 2 || w != 2 || s != 0 {
+		t.Errorf("tasks: %d in Redis, %d in NATS, %d with the default prefix, %d in staging; want 1, 2, 2, 0", r, n, w, s)
+	}
+
+	for name, client := range map[string]*Client{"redis": redis, "nats": nats} {
+		t.Setenv("JOBS_BACKEND", name)
+		t.Setenv("NATS_PREFIX", "")
+		t.Setenv("JOBS_CONCURRENCY", "2")
+		srv, err := NewServer()
+		if err != nil {
+			t.Fatal(err)
+		}
+		var together sync.WaitGroup
+		together.Add(2)
+		done := make(chan bool, 2)
+		srv.Handle("pair", func(context.Context, *Task) error {
+			together.Done()
+			together.Wait() // for the other one
+			done <- true
+			return nil
+		})
+		sched, err := NewScheduler()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := sched.Register("@daily", NewTask("pair", nil)); err != nil {
+			t.Error(err)
+		}
+		running, stop := context.WithCancel(ctx)
+		var wg sync.WaitGroup
+		if err := srv.Start(running, &wg); err != nil {
+			t.Fatal(err)
+		}
+		if err := sched.Start(running, &wg); err != nil {
+			t.Fatal(err)
+		}
+		for range 2 {
+			if _, err := client.Enqueue(ctx, NewTask("pair", nil)); err != nil {
+				t.Fatal(err)
+			}
+		}
+		for range 2 {
+			select {
+			case <-done:
+			case <-time.After(10 * time.Second):
+				t.Fatalf("%s: the two tasks do not run together", name)
+			}
+		}
+		stop()
+		wg.Wait()
+	}
+
+	t.Setenv("JOBS_BACKEND", "jetstream")
+	if _, err := NewClient(); err == nil {
+		t.Error("an unknown backend: no error")
+	}
+}
+`
+
+// The API of the dashboard finds a task by the id that the page sends.
+const jobsAdminTest = `package jobsadmin
+
+import (
+	"context"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+	"time"
+
+	"example.com/acme/widgets/internal/jobs"
+	"github.com/alicebob/miniredis/v2"
+	"github.com/appsome/ix/runtime/natsx/natstest"
+)
+
+func TestAPI(t *testing.T) {
+	t.Setenv("REDIS_ADDR", miniredis.RunT(t).Addr())
+	t.Setenv("NATS_URL", natstest.RunServer(t).ClientURL())
+	for _, backend := range []string{"redis", "nats"} {
+		t.Setenv("JOBS_BACKEND", backend)
+		c, err := jobs.NewClient()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := c.Enqueue(context.Background(), jobs.NewTask("x", nil), jobs.TaskID("import:42/ü"), jobs.Delay(time.Hour)); err != nil {
+			t.Fatal(err)
+		}
+		c.Close()
+		h := MustHandler()
+		const task = "/queues/default/tasks/import%3A42%2F%C3%BC" // encodeURIComponent
+		for _, call := range []struct {
+			method, path string
+			status       int
+			body         string
+		}{
+			{"GET", "/queues", 200, "\"scheduled\":1"},
+			{"GET", "/queues/default/tasks?state=scheduled", 200, "\"id\":\"import:42/ü\""},
+			{"GET", task + "/run", 405, ""},
+			{"POST", task + "/run", 204, ""},
+			{"GET", "/queues/default/tasks", 200, "import:42"},
+			{"POST", task + "/archive", 204, ""},
+			{"DELETE", task, 204, ""},
+			{"DELETE", task, 502, "not found"},
+		} {
+			w := httptest.NewRecorder()
+			h.ServeHTTP(w, httptest.NewRequest(call.method, call.path, nil))
+			if w.Code != call.status || !strings.Contains(w.Body.String(), call.body) {
+				t.Errorf("%s: %s %s: %d %s", backend, call.method, call.path, w.Code, w.Body)
+			}
+		}
+	}
+	w := httptest.NewRecorder()
+	Closed(MustHandler()).ServeHTTP(w, httptest.NewRequest("GET", "/queues", nil))
+	if w.Code != http.StatusForbidden || !strings.Contains(w.Body.String(), "jobsadmin.Closed") {
+		t.Errorf("Closed: %d %s", w.Code, w.Body)
+	}
+}
+`
+
+// A new project does not hand its tasks to anybody who asks.
+const jobsClosedTest = `package server
+
+import (
+	"net/http/httptest"
+	"testing"
+)
+
+func TestJobsAreClosed(t *testing.T) {
+	s := New(nil)
+	for path, want := range map[string]int{"/admin/jobs/queues": 403, "/health": 200} {
+		w := httptest.NewRecorder()
+		s.handler.ServeHTTP(w, httptest.NewRequest("GET", path, nil))
+		if w.Code != want {
+			t.Errorf("%s: %d, want %d", path, w.Code, want)
+		}
 	}
 }
 `

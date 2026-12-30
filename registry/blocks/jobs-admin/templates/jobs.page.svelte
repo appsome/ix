@@ -104,6 +104,9 @@
     await loadTasks();
   }
 
+  // NATS does not count failures; retry and archived show them there.
+  $: counted = queues.some((q) => q.processed);
+
   onMount(async () => {
     await loadQueues();
     await loadTasks();
@@ -132,7 +135,7 @@
             <th class="px-3 py-2">Scheduled</th>
             <th class="px-3 py-2">Retry</th>
             <th class="px-3 py-2">Archived</th>
-            <th class="px-3 py-2">Failed</th>
+            {#if counted}<th class="px-3 py-2">Failed</th>{/if}
             <th class="px-3 py-2"></th>
           </tr>
         </thead>
@@ -147,7 +150,7 @@
               <td class="px-3 py-2">{q.scheduled}</td>
               <td class="px-3 py-2">{q.retry}</td>
               <td class="px-3 py-2">{q.archived}</td>
-              <td class="px-3 py-2">{q.failed}</td>
+              {#if counted}<td class="px-3 py-2">{q.failed}</td>{/if}
               <td class="px-3 py-2">
                 <button class="text-blue-600 hover:underline" on:click={() => selectQueue(q.queue)}>view</button>
               </td>
@@ -197,10 +200,12 @@
                     {#if state === 'scheduled' || state === 'retry' || state === 'archived'}
                       <button class="text-blue-600 hover:underline" on:click={() => act(task, 'run')}>run</button>
                     {/if}
-                    {#if state !== 'archived'}
+                    {#if state !== 'archived' && state !== 'active'}
                       <button class="text-amber-600 hover:underline" on:click={() => act(task, 'archive')}>archive</button>
                     {/if}
-                    <button class="text-red-600 hover:underline" on:click={() => act(task, 'delete')}>delete</button>
+                    {#if state !== 'active'}
+                      <button class="text-red-600 hover:underline" on:click={() => act(task, 'delete')}>delete</button>
+                    {/if}
                   </div>
                 </td>
               </tr>

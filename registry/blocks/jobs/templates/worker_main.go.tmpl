@@ -1,14 +1,15 @@
 // Command worker is the {{.Module}} background-task processor.
 //
 // Owned by the jobs block; written once, then yours to extend. It runs the
-// Asynq worker server and (when JOBS_SCHEDULER=1) the cron scheduler in the
+// worker server and (when JOBS_SCHEDULER=1) the cron scheduler in the
 // same process, both stopping on SIGINT/SIGTERM. Register your task handlers in
 // handlers.go (RegisterHandlers) and your recurring schedules in
 // RegisterSchedules; this file only wires the lifecycle.
 //
-// Scale workers horizontally by running more replicas — but keep exactly ONE
-// process with JOBS_SCHEDULER=1, or recurring tasks get enqueued multiple
-// times. The helm block's worker deployment sets this up (values: worker.*).
+// Scale workers horizontally by running more replicas. With the tasks on Redis
+// keep exactly ONE process with JOBS_SCHEDULER=1, or recurring tasks get enqueued
+// multiple times; on NATS (JOBS_BACKEND=nats) set it on all of them. The helm
+// block's worker deployment sets this up (values: worker.*).
 package main
 
 import (

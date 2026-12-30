@@ -272,8 +272,8 @@ block's `runtime.version` advances.
 | `auth-jwt` | runtime-glue | JWT issue/validate + claims; logic in `runtime/auth`. |
 | `pubsub` | runtime-glue | in-proc, Postgres NOTIFY, Redis or NATS broker; logic in `runtime/pubsub`. |
 | `metrics` | runtime-glue | Prometheus endpoint + error registry; logic in `runtime/metric`. |
-| `jobs` | runtime-glue | Asynq (Redis) background task queue + worker binary; logic in `runtime/jobs`. |
-| `jobs-admin` | frontend | Optional dashboard to monitor/manage Asynq jobs. |
+| `jobs` | runtime-glue | Background task queue on Redis (Asynq) or NATS JetStream + worker binary; logic in `runtime/jobs`. |
+| `jobs-admin` | frontend | Optional dashboard to monitor/manage background jobs. |
 | `admin-cli` | infra | user/role/policy management CLI. |
 | `docker` | infra | multi-service Dockerfiles + air hot-reload. |
 | `compose` | infra | docker-compose: postgres(+postgis), redis, optional nats, services, migrations. |

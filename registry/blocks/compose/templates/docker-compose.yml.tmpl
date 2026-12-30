@@ -34,7 +34,7 @@ services:
       retries: 5
 
   # Off by default. To carry pubsub through it, put COMPOSE_PROFILES=nats and
-  # NATS_URL=nats://nats:4222 in .env.
+  # NATS_URL=nats://nats:4222 in .env. JOBS_BACKEND=nats keeps the tasks there too.
   nats:
     image: nats:2.12-alpine
     profiles: ["nats"]
@@ -75,6 +75,7 @@ services:
       - AUTHZ_TREE=${AUTHZ_TREE:-false}
       - NATS_URL=${NATS_URL:-}
       - NATS_PREFIX=${NATS_PREFIX:-}
+      - JOBS_BACKEND=${JOBS_BACKEND:-}
       - REDIS_ADDR=redis:6379
     ports:
       - "8080:8080"
@@ -89,13 +90,17 @@ services:
 
   # Background worker for the jobs block. Uncomment once you `ix add jobs` and
   # add a `worker` target to Dockerfile.api (build ./cmd/worker). Set
-  # JOBS_SCHEDULER=1 on exactly one replica to run cron schedules.
+  # JOBS_SCHEDULER=1 on exactly one replica to run cron schedules, or on all of
+  # them with JOBS_BACKEND=nats.
   # worker:
   #   build:
   #     context: .
   #     dockerfile: Dockerfile.api
   #     target: worker
   #   environment:
+  #     - NATS_URL=${NATS_URL:-}
+  #     - NATS_PREFIX=${NATS_PREFIX:-}
+  #     - JOBS_BACKEND=${JOBS_BACKEND:-}
   #     - REDIS_ADDR=redis:6379
   #     - JOBS_SCHEDULER=1
   #   depends_on:

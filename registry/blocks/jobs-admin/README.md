@@ -1,0 +1,35 @@
+# Block: `jobs-admin`
+
+A dashboard for the tasks of the `jobs` block, on Redis and on NATS: counts per
+queue, tasks by state, and buttons to run, archive and delete them.
+
+Status: **available**. `ix add jobs-admin` vendors:
+
+- `internal/jobsadmin/handler.go`: the JSON API, mounted at `/admin/jobs` in
+  `internal/api/server/server.go`.
+- `web/src/routes/(admin)/jobs/+page.svelte`: the page.
+
+## Open it to your admins
+
+Whoever reaches the API can read, run and delete every task, so it starts behind
+`jobsadmin.Closed`, which answers 403. Put your own middleware there. With the
+`auth-jwt` block, in `server.go`:
+
+```go
+r.With(auth.AuthMiddleware(tokens), adminOnly).Mount("/admin/jobs", jobsadmin.MustHandler())
+```
+
+```go
+func adminOnly(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if _, ok := auth.RequireRole(r.Context(), auth.RoleAdmin); !ok {
+			http.Error(w, "forbidden", http.StatusForbidden)
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+```
+
+A project that added this block before version 0.2.0 has the API mounted without
+`Closed`. `ix upgrade` does not change that line: check that it has a middleware.
