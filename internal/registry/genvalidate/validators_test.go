@@ -348,6 +348,7 @@ const jobsTest = `package jobs
 
 import (
 	"context"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -446,6 +447,11 @@ func TestBackends(t *testing.T) {
 	if _, err := NewClient(); err == nil {
 		t.Error("an unknown backend: no error")
 	}
+	t.Setenv("JOBS_BACKEND", "nats")
+	t.Setenv("JOBS_REPLICAS", "3 ")
+	if _, err := NewClient(); err == nil || !strings.Contains(err.Error(), "JOBS_REPLICAS") {
+		t.Errorf("JOBS_REPLICAS that is no number: err = %v", err)
+	}
 }
 `
 
@@ -474,8 +480,10 @@ func TestAPI(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if _, err := c.Enqueue(context.Background(), jobs.NewTask("x", nil), jobs.TaskID("import:42/ü"), jobs.Delay(time.Hour)); err != nil {
-			t.Fatal(err)
+		for _, id := range []string{"import:42/ü", "50%25", "50%"} {
+			if _, err := c.Enqueue(context.Background(), jobs.NewTask("x", nil), jobs.TaskID(id), jobs.Delay(time.Hour)); err != nil {
+				t.Fatal(err)
+			}
 		}
 		c.Close()
 		h := MustHandler()
@@ -485,7 +493,9 @@ func TestAPI(t *testing.T) {
 			status       int
 			body         string
 		}{
-			{"GET", "/queues", 200, "\"scheduled\":1"},
+			{"GET", "/queues", 200, "\"scheduled\":3"},
+			{"DELETE", "/queues/default/tasks/50%2525", 204, ""}, // of the task 50%25, not 50%
+			{"GET", "/queues/default/tasks?state=scheduled", 200, "\"id\":\"50%\""},
 			{"GET", "/queues/default/tasks?state=scheduled", 200, "\"id\":\"import:42/ü\""},
 			{"GET", task + "/run", 405, ""},
 			{"POST", task + "/run", 204, ""},

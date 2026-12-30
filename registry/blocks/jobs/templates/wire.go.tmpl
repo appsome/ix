@@ -25,14 +25,17 @@ import (
 
 // open picks where the tasks are: JOBS_BACKEND is "nats", or "redis", which is also
 // the default. Set the same for every process that enqueues or works.
-func open[T any](redis func(RedisConfig) (T, error), nats func(context.Context, JetStreamConfig) (T, error)) (T, error) {
+func open[T any](redis func(RedisConfig) (T, error), nats func(context.Context, JetStreamConfig) (T, error)) (none T, err error) {
 	switch backend := os.Getenv("JOBS_BACKEND"); backend {
 	case "", "redis":
 		return redis(RedisFromEnv())
 	case "nats":
-		return nats(context.Background(), JetStreamFromEnv())
+		cfg, err := JetStreamFromEnv()
+		if err != nil {
+			return none, err
+		}
+		return nats(context.Background(), cfg)
 	default:
-		var none T
 		return none, fmt.Errorf("jobs: JOBS_BACKEND is %q, want redis or nats", backend)
 	}
 }
@@ -40,14 +43,18 @@ func open[T any](redis func(RedisConfig) (T, error), nats func(context.Context, 
 // JetStreamFromEnv builds the NATS config from the environment: NATS_URL and the
 // other NATS_* vars of natsx.ConfigFromEnv, NATS_PREFIX, which separates deployments
 // that share a NATS, and JOBS_REPLICAS, how many servers of a NATS cluster keep every
-// task (default 1).
-func JetStreamFromEnv() JetStreamConfig {
-	replicas, _ := strconv.Atoi(os.Getenv("JOBS_REPLICAS"))
+// task (default 1). A process that starts applies its number to all tasks there are, so
+// a wrong one is an error.
+func JetStreamFromEnv() (JetStreamConfig, error) {
+	replicas, err := strconv.Atoi(cmp.Or(os.Getenv("JOBS_REPLICAS"), "1"))
+	if err != nil {
+		return JetStreamConfig{}, fmt.Errorf("jobs: JOBS_REPLICAS: %w", err)
+	}
 	return JetStreamConfig{
 		NATS:     natsx.ConfigFromEnv(),
 		Prefix:   cmp.Or(os.Getenv("NATS_PREFIX"), "{{.App}}") + ".jobs",
 		Replicas: replicas,
-	}
+	}, nil
 }
 
 // RedisFromEnv builds the Redis config from the environment. REDIS_URL wins if

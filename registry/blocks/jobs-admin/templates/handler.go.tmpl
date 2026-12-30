@@ -98,13 +98,14 @@ func (h *handler) deleteTask(w http.ResponseWriter, r *http.Request) {
 	h.act(w, h.insp.DeleteTask(param(r, "queue"), param(r, "id")))
 }
 
-// param is a part of the path as the caller meant it: chi leaves import%3A42 as it is.
+// param is a part of the path as the caller meant it. chi cuts it from RawPath, which
+// is still encoded, or from Path, which is not, when net/http leaves RawPath empty.
 func param(r *http.Request, name string) string {
-	raw := chi.URLParam(r, name)
-	if v, err := url.PathUnescape(raw); err == nil {
-		return v
+	v := chi.URLParam(r, name)
+	if r.URL.RawPath != "" {
+		v, _ = url.PathUnescape(v) // net/http has refused a wrong encoding
 	}
-	return raw
+	return v
 }
 
 // act maps a management call's error to a response: 204 on success, 502 on

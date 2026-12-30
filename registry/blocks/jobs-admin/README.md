@@ -13,7 +13,8 @@ Status: **available**. `ix add jobs-admin` vendors:
 
 Whoever reaches the API can read, run and delete every task, so it starts behind
 `jobsadmin.Closed`, which answers 403. Put your own middleware there. With the
-`auth-jwt` block, in `server.go`:
+`auth-jwt` block, give `server.New` a second parameter, `tokens *auth.TokenService`,
+pass it `tokenService` in `cmd/api/main.go`, and in `server.go`:
 
 ```go
 r.With(auth.AuthMiddleware(tokens), adminOnly).Mount("/admin/jobs", jobsadmin.MustHandler())
@@ -32,4 +33,5 @@ func adminOnly(next http.Handler) http.Handler {
 ```
 
 A project that added this block before version 0.2.0 has the API mounted without
-`Closed`. `ix upgrade` does not change that line: check that it has a middleware.
+`Closed`. `ix upgrade` does not change that line, and warns when it still has no
+middleware.

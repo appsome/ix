@@ -24,7 +24,7 @@ Every task runs at least once, so a handler must cope with running twice.
 | `REDIS_URL`, or `REDIS_ADDR`, `REDIS_PASSWORD`, `REDIS_DB` | the Redis; `127.0.0.1:6379` by default |
 | `NATS_URL`, `NATS_CREDS`, … | the NATS, version 2.12 or later with JetStream; all variables are in the README of the `pubsub` block |
 | `NATS_PREFIX` | first part of every subject; `<app>` by default. Deployments that share a NATS need different ones |
-| `JOBS_REPLICAS` | how many servers of a NATS cluster keep every task; 1 by default, 3 to survive the loss of one |
+| `JOBS_REPLICAS` | how many servers of a NATS cluster keep every task; 1 by default, 3 to survive the loss of one. The same for the API and the workers: each one that starts applies its number to all tasks |
 
 On NATS the tasks are in one stream, `<NATS_PREFIX>%2Ejobs`, on the subjects
 `<NATS_PREFIX>.jobs.>`. (`%2E` is a dot, which the name of a stream cannot have.) The

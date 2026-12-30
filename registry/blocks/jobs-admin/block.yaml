@@ -60,3 +60,8 @@ hooks:
   post_add:
     - "go mod tidy"
     - "echo 'Jobs admin added: API mounted at /admin/jobs and closed: put your admin auth middleware in the place of jobsadmin.Closed in internal/api/server/server.go, dashboard at /jobs. Dev proxy for /admin ships with admin-svelte. If the mount patch reported a missing anchor, run `ix upgrade graphql-server admin-svelte`, then `ix add jobs-admin` again.'"
+  # The patch leaves the line of a project from before 0.2.0 as it is: open.
+  post_upgrade:
+    - >-
+      if grep -qs '^.r.Mount("/admin/jobs"' internal/api/server/server.go;
+      then echo 'WARNING: whoever reaches the API can read, run and delete your tasks. In internal/api/server/server.go put your admin auth middleware before that Mount: r.With(yours).Mount("/admin/jobs", ...)'; fi
