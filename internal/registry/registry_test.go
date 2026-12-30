@@ -171,6 +171,57 @@ func main() {
 	}
 }
 
+// The READMEs tell users to change the lines a block has inserted, and "ix upgrade"
+// applies every patch again.
+func TestApplyPatch_KeepsWhatTheUserChanged(t *testing.T) {
+	vars := map[string]any{"Module": "example.com/acme/widgets"}
+	for name, tc := range map[string]struct {
+		before   string
+		patch    Patch
+		old, new string // what the user changes in the inserted lines
+	}{
+		"wiring": {
+			before: "package main\n\nimport (\n\t\"log\"\n)\n\nfunc main() {\n\t// ix:wire-services\n\tlog.Print()\n}\n",
+			patch:  Patch{Anchor: "// ix:wire-services", Imports: []string{"{{.Module}}/internal/pubsub"}, Insert: "broker := pubsub.New(dsn)\ndefer broker.Close()"},
+			old:    "pubsub.New(dsn)", new: `pubsub.New(dsn, "orders")`,
+		},
+		"a link": {
+			before: "<nav>\n  <!-- links -->\n</nav>\n",
+			patch:  Patch{Anchor: "<!-- links -->", Present: `href="/jobs"`, Insert: `<a class="rounded" href="/jobs">Jobs</a>`},
+			old:    `class="rounded" href="/jobs">Jobs`, new: `href="/jobs" class="nav">Queue`,
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			root := t.TempDir()
+			tc.patch.File = "target"
+			target := filepath.Join(root, tc.patch.File)
+			if err := os.WriteFile(target, []byte(tc.before), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			if applied, err := applyPatch(root, tc.patch, vars); err != nil || !applied {
+				t.Fatalf("applyPatch = %v, %v, want it applied", applied, err)
+			}
+			got, _ := os.ReadFile(target)
+			changed := strings.Replace(string(got), tc.old, tc.new, 1)
+			if changed == string(got) {
+				t.Fatalf("the patch is not in the file:\n%s", got)
+			}
+			if err := os.WriteFile(target, []byte(changed), 0o644); err != nil {
+				t.Fatal(err)
+			}
+
+			applied, err := applyPatch(root, tc.patch, vars)
+
+			if err != nil || applied {
+				t.Errorf("applyPatch = %v, %v, want nothing to do", applied, err)
+			}
+			if got, _ := os.ReadFile(target); string(got) != changed {
+				t.Errorf("the file changed:\n%s", got)
+			}
+		})
+	}
+}
+
 func TestUpgrade_MergesUpstreamWithLocalEdits(t *testing.T) {
 	root := t.TempDir()
 	m := DefaultManifest("gitlab.com/acme/widgets", false)

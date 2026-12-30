@@ -50,7 +50,7 @@ func TestNATSBroker_RefusesATopicWithoutASubject(t *testing.T) {
 	b := natsBroker(t, natstest.RunServer(t), "app")
 	ch := subscribe(t, b, topicA)
 
-	for name, topic := range map[string]string{"empty": "", "too long": strings.Repeat("x", maxSubject), "too long once escaped": strings.Repeat("/", maxSubject/2)} {
+	for name, topic := range map[string]string{"empty": "", "too long": strings.Repeat("x", natsx.MaxSubject), "too long once escaped": strings.Repeat("/", natsx.MaxSubject/2)} {
 		if err := b.Publish(context.Background(), topic, []byte("x")); err == nil {
 			t.Errorf("%s: no error", name)
 		}

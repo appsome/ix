@@ -211,7 +211,8 @@ Key ideas:
 - **`patches`** let a block inject into files another block owns, via named
   **anchors** (`// ix:wire-services` comments the base scaffold ships). Anchors
   are stable insertion points — no fragile line numbers. An upgrade re-applies
-  patches idempotently (skip if the insert text is already present).
+  patches idempotently: it skips a file that has the inserted text, the imports of
+  the patch, or the text the patch names as `present`.
 - **`runtime`** declares the versioned module dep, keeping the hybrid split
   explicit and machine-checkable.
 
@@ -336,9 +337,10 @@ project's `go.mod`). **A runtime change that isn't tagged is invisible to every
 downstream project**: they keep resolving the old tag, and a local checkout
 silently drifts from what CI fetches. So whenever you touch `runtime/`:
 
-1. **Tag it.** Cut `runtime/vX.Y.Z` for the new runtime tree (semver: patch for
-   fixes, minor for additive API, major for breaking). This is separate from
-   the CLI/registry version; the runtime versions on its own cadence.
+1. **Tag it.** Add a section to `runtime/CHANGELOG.md`, then cut `runtime/vX.Y.Z`
+   for the new runtime tree (semver: patch for fixes, minor for additive API, major
+   for breaking). This is separate from the CLI/registry version; the runtime
+   versions on its own cadence.
 2. **Bump the block pins.** Update `runtime: version:` in every `block.yaml`
    that imports the changed package(s) (e.g. `auth-jwt`, `authz`, `metrics`,
    `pubsub`) to the new tag, and bump those blocks' own `version:`.
@@ -358,8 +360,8 @@ did not change. If it did, downstream projects can never `go get -u` to the fix.
 ## 11. Status
 
 The framework is built and verified end-to-end. The runtime module
-(`util`, `metric`, `pubsub`, `auth`, `authz`, `middleware`, `jobs`) builds and
-passes hermetic tests. The CLI does `init`, `add`, `list`, `generate`, `migrate`,
+(`util`, `metric`, `pubsub`, `auth`, `authz`, `middleware`, `jobs`, `natsx`) builds
+and passes hermetic tests. The CLI does `init`, `add`, `list`, `generate`, `migrate`,
 `diff`, `upgrade`, and `doctor`, with the 3-way merge engine driving in-place
 block upgrades against the committed `.ix/baseline/`. The block catalogue in §8 is
 fully addable, and a runnable [reference example](../examples/reference) ties the

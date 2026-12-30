@@ -3,6 +3,7 @@ package jobs
 import (
 	"context"
 	"log"
+	"maps"
 	"sync"
 
 	"github.com/hibiken/asynq"
@@ -12,6 +13,10 @@ import (
 // failed and schedules a retry (up to its MaxRetry); returning nil marks it
 // complete. Handlers must be idempotent because delivery is at-least-once.
 type HandlerFunc func(ctx context.Context, task *Task) error
+
+// SkipRetry is for a handler that cannot succeed: a task whose handler returns an
+// error that wraps it is archived at once.
+var SkipRetry = asynq.SkipRetry
 
 // Config tunes the worker Server. The zero value is usable: Concurrency
 // defaults to 10 and a single weighted "default" queue is used.
@@ -27,8 +32,11 @@ type Config struct {
 // Server processes enqueued tasks by dispatching them to registered handlers.
 // Register handlers with Handle, then Run (blocking) or Start (background).
 type Server struct {
-	inner *asynq.Server
-	mux   *asynq.ServeMux
+	inner interface { // *asynq.Server or *jetStreamServer
+		Start(asynq.Handler) error
+		Shutdown()
+	}
+	mux *asynq.ServeMux
 }
 
 // NewServer constructs a worker Server. Register handlers before running it.
@@ -37,19 +45,24 @@ func NewServer(cfg Config) (*Server, error) {
 	if err != nil {
 		return nil, err
 	}
-	concurrency := cfg.Concurrency
-	if concurrency <= 0 {
-		concurrency = 10
-	}
-	queues := cfg.Queues
-	if len(queues) == 0 {
-		queues = map[string]int{"default": 1}
-	}
+	concurrency, queues := serverDefaults(cfg.Concurrency, cfg.Queues)
 	srv := asynq.NewServer(opt, asynq.Config{
 		Concurrency: concurrency,
 		Queues:      queues,
 	})
 	return &Server{inner: srv, mux: asynq.NewServeMux()}, nil
+}
+
+func serverDefaults(concurrency int, queues map[string]int) (int, map[string]int) {
+	if concurrency <= 0 {
+		concurrency = 10
+	}
+	queues = maps.Clone(queues)
+	maps.DeleteFunc(queues, func(_ string, weight int) bool { return weight <= 0 }) // as Asynq
+	if len(queues) == 0 {
+		queues = map[string]int{"default": 1}
+	}
+	return concurrency, queues
 }
 
 // Handle registers fn as the handler for tasks of the given type. Call once per

@@ -10,10 +10,15 @@ import (
 
 // Scheduler enqueues recurring tasks on a cron schedule. It is separate from
 // the Server: the Scheduler decides WHEN a task is enqueued; the Server's
-// handlers decide what happens when one runs. Run exactly one Scheduler per
-// cluster — running several double-enqueues every entry.
+// handlers decide what happens when one runs. On Redis run exactly one Scheduler
+// per cluster — running several double-enqueues every entry. On NATS every replica
+// can run one; see NewJetStreamScheduler.
 type Scheduler struct {
-	inner *asynq.Scheduler
+	inner interface { // *asynq.Scheduler or *jetStreamScheduler
+		Register(cronspec string, task *asynq.Task, opts ...asynq.Option) (string, error)
+		Start() error
+		Shutdown()
+	}
 }
 
 // NewScheduler constructs a Scheduler against the given Redis. Register entries
