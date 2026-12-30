@@ -11,8 +11,8 @@
 //	admin-cli role assign --user alice --role ADMIN --dom '*'
 //	admin-cli role remove --user alice --role ADMIN --dom '*'
 //
-// With AUTHZ_TREE=true a role is also valid in the tenants below --dom; --exact
-// limits it to that one tenant.
+// With AUTHZ_TREE=true a role is also valid in the tenants below --dom; "assign
+// --exact" limits it to that one tenant. "remove" takes both away.
 //
 // Written once by the admin-cli block; extend it with project-specific commands.
 package main
@@ -23,6 +23,9 @@ import (
 	"flag"
 	"fmt"
 	"os"
+	"slices"
+	"strconv"
+	"strings"
 	"text/tabwriter"
 
 	_ "github.com/lib/pq"
@@ -163,34 +166,52 @@ func roleCmd(ctx context.Context, svc *authz.Service, args []string) error {
 		user := fs.String("user", "", "user id")
 		role := fs.String("role", "", "role name (e.g. ADMIN)")
 		dom := fs.String("dom", "*", "tenant domain ('*' = cross-tenant)")
-		exact := fs.Bool("exact", false, "only this tenant, not the ones below it (needs AUTHZ_TREE=true)")
+		exact := new(bool)
+		if args[0] == "assign" {
+			exact = fs.Bool("exact", false, "only this tenant, not the ones below it (needs AUTHZ_TREE=true)")
+		}
 		if err := fs.Parse(args[1:]); err != nil {
 			return err
 		}
 		if *user == "" || *role == "" {
 			return fmt.Errorf("role %s: --user and --role are required", args[0])
 		}
-		domain := runtimeauthz.Domain(*dom)
-		if *exact {
-			if domain == runtimeauthz.CrossTenantDomain {
-				return fmt.Errorf("role %s: --exact needs --dom with one tenant", args[0])
-			}
-			domain = runtimeauthz.ExactDomain(domain)
+		// "role list" prints a role assigned with --exact as "org-1!".
+		tenant, listed := strings.CutSuffix(*dom, string(runtimeauthz.ExactDomain("")))
+		only := *exact || listed
+		if only && tenant == string(runtimeauthz.CrossTenantDomain) {
+			return fmt.Errorf("role %s: --dom '*' is every tenant, not one", args[0])
 		}
-		row := runtimeauthz.GroupingRow{
-			User:   runtimeauthz.Subject(*user),
-			Role:   runtimeauthz.Subject(*role),
-			Domain: domain,
+		row := func(d runtimeauthz.Domain) runtimeauthz.GroupingRow {
+			return runtimeauthz.GroupingRow{User: runtimeauthz.Subject(*user), Role: runtimeauthz.Subject(*role), Domain: d}
 		}
-		var changed bool
-		var err error
+
+		// The two forms are two rows, and one alone keeps the access: remove
+		// deletes both, assign leaves the one asked for.
+		wide := runtimeauthz.Domain(tenant)
+		drop := []runtimeauthz.Domain{wide, runtimeauthz.ExactDomain(wide)}
+		changed := false
 		if args[0] == "assign" {
-			changed, err = svc.AddGroupingPolicy(ctx, row)
-		} else {
-			changed, err = svc.RemoveGroupingPolicy(ctx, row)
+			keep := wide
+			if only {
+				if on, _ := strconv.ParseBool(os.Getenv("AUTHZ_TREE")); !on {
+					return fmt.Errorf("role assign: --exact gives no access without AUTHZ_TREE=true; set it here as on the server")
+				}
+				keep = runtimeauthz.ExactDomain(wide)
+			}
+			added, err := svc.AddGroupingPolicy(ctx, row(keep))
+			if err != nil {
+				return err
+			}
+			changed = added
+			drop = slices.DeleteFunc(drop, func(d runtimeauthz.Domain) bool { return d == keep })
 		}
-		if err != nil {
-			return err
+		for _, d := range drop {
+			removed, err := svc.RemoveGroupingPolicy(ctx, row(d))
+			if err != nil {
+				return err
+			}
+			changed = changed || removed
 		}
 		report(changed, args[0])
 		return nil
@@ -201,7 +222,7 @@ func roleCmd(ctx context.Context, svc *authz.Service, args []string) error {
 
 func report(changed bool, verb string) {
 	if changed {
-		fmt.Printf("ok: %sed\n", verb)
+		fmt.Printf("ok: %sed\n", strings.TrimSuffix(verb, "e"))
 	} else {
 		fmt.Printf("no change (already in desired state)\n")
 	}
@@ -216,7 +237,7 @@ Usage:
   admin-cli policy remove --sub <s> --dom <d> --obj <r> --act <a>
   admin-cli role list
   admin-cli role assign --user <u> --role <r> --dom <d> [--exact]
-  admin-cli role remove --user <u> --role <r> --dom <d> [--exact]
+  admin-cli role remove --user <u> --role <r> --dom <d>
 
 Connects via the DB_USER/DB_PASS/DB_HOST/DB_NAME environment variables.`)
 	return nil
