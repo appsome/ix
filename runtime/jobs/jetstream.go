@@ -46,7 +46,11 @@ type JetStreamConfig struct {
 const (
 	defaultMaxRetry = 25                  // as Asynq
 	archiveFor      = 90 * 24 * time.Hour // as Asynq
+	archiveMax      = 10_000              // of a queue, as Asynq
 	taskHeader      = "Ix-Task"
+	// headroom is what a task can grow after it is accepted: headers with its error,
+	// escaped, and its next subject.
+	headroom = 16 << 10
 )
 
 // taskStream keeps every task of a deployment in one stream, as one message on
@@ -59,6 +63,7 @@ const (
 // archived and completed ones when their time is over. A subject holds one message,
 // so writing a task again in the same state replaces it.
 type taskStream struct {
+	cfg    JetStreamConfig
 	conn   *nats.Conn
 	js     jetstream.JetStream
 	stream jetstream.Stream
@@ -70,17 +75,9 @@ func openTaskStream(ctx context.Context, cfg JetStreamConfig) (*taskStream, erro
 	if err != nil {
 		return nil, fmt.Errorf("jobs: %w", err)
 	}
-	s := &taskStream{conn: conn, prefix: cfg.Prefix + "."}
+	s := &taskStream{cfg: cfg, conn: conn, prefix: cfg.Prefix + "."}
 	if s.js, err = jetstream.New(conn); err == nil {
-		s.stream, err = s.js.CreateOrUpdateStream(ctx, jetstream.StreamConfig{
-			Name:              strings.ReplaceAll(cfg.Prefix, ".", "_"),
-			Subjects:          []string{s.prefix + "*.*.*.*"},
-			Retention:         jetstream.WorkQueuePolicy,
-			MaxMsgsPerSubject: 1,
-			Replicas:          cfg.Replicas,
-			AllowMsgSchedules: true,
-			AllowMsgTTL:       true,
-		})
+		s.stream, err = s.create(ctx)
 	}
 	// An older server ignores the setting, and would keep a delayed task forever.
 	if err == nil && !s.stream.CachedInfo().Config.AllowMsgSchedules {
@@ -95,13 +92,27 @@ func openTaskStream(ctx context.Context, cfg JetStreamConfig) (*taskStream, erro
 	return s, nil
 }
 
+// create makes the stream when it is missing.
+func (s *taskStream) create(ctx context.Context) (jetstream.Stream, error) {
+	return s.js.CreateOrUpdateStream(ctx, jetstream.StreamConfig{
+		// A name has no dots. With _ instead, a.b would take the stream of a_b.
+		Name:              strings.ReplaceAll(s.cfg.Prefix, ".", "%2E"),
+		Subjects:          []string{s.prefix + "*.*.*.*"},
+		Retention:         jetstream.WorkQueuePolicy,
+		MaxMsgsPerSubject: 1,
+		Replicas:          s.cfg.Replicas,
+		AllowMsgSchedules: true,
+		AllowMsgTTL:       true,
+	})
+}
+
 // NewJetStreamClient connects, creates the stream when it is missing, and returns a
 // Client that enqueues to it. It works like that of NewClient, except:
 //
 //   - Unique refuses a second task until the first has succeeded or is archived,
 //     whatever its ttl. With TaskID the id alone decides.
 //   - A task is at most as large as the server allows a message to be, 1 MB by
-//     default.
+//     default, less 16 KB.
 func NewJetStreamClient(ctx context.Context, cfg JetStreamConfig) (*Client, error) {
 	s, err := openTaskStream(ctx, cfg)
 	if err != nil {
@@ -203,6 +214,9 @@ func (s *taskStream) enqueue(ctx context.Context, task *asynq.Task, opts []asynq
 	if t.Type == "" {
 		return nil, errors.New("the task has no type")
 	}
+	if most := s.conn.MaxPayload() - headroom; int64(len(task.Payload())) > most {
+		return nil, fmt.Errorf("the payload has %d bytes, and NATS takes %d", len(task.Payload()), most)
+	}
 	// No other message may be on these subjects. As with Asynq, an id is taken until
 	// its task is gone, and a unique task can come again when the last one failed.
 	taken := ""
@@ -214,6 +228,10 @@ func (s *taskStream) enqueue(ctx context.Context, task *asynq.Task, opts []asynq
 		id = digest(t.Type, string(task.Payload()))
 	default:
 		id = uuid.NewString()
+	}
+	// No state has a longer subject than scheduled.
+	if queue == "" || id == "" || len(s.subject(StateScheduled, queue, id)) > natsx.MaxSubject {
+		return nil, fmt.Errorf("queue %q or task id %q is empty or too long", queue, id)
 	}
 	if taken != "" {
 		taken = s.prefix + taken + natsx.Token(queue) + "." + natsx.Token(id)
@@ -238,9 +256,6 @@ func digest(parts ...string) string {
 // put writes a task in a state, and returns when the stream has it.
 func (s *taskStream) put(ctx context.Context, state State, queue, id string, t record, payload []byte, opts ...jetstream.PublishOpt) error {
 	msg := nats.NewMsg(s.subject(state, queue, id))
-	if queue == "" || id == "" || len(msg.Subject) > natsx.MaxSubject {
-		return fmt.Errorf("queue %q or task id %q is empty or too long", queue, id)
-	}
 	head, err := json.Marshal(t)
 	if err != nil {
 		return err
@@ -262,6 +277,10 @@ func (s *taskStream) put(ctx context.Context, state State, queue, id string, t r
 	var refused *jetstream.APIError
 	if errors.As(err, &refused) && (refused.ErrorCode == jetstream.JSErrCodeStreamWrongLastSequence || refused.ErrorCode == jetstream.JSErrCodeStreamWrongLastSequenceConstant) {
 		return ErrDuplicateTask
+	}
+	if err == nil && state == StateArchived {
+		// The oldest make room. If this fails, the next archived task does it.
+		_ = s.stream.Purge(ctx, jetstream.WithPurgeSubject(s.subject(state, queue, "")+">"), jetstream.WithPurgeKeep(archiveMax))
 	}
 	return err
 }

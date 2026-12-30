@@ -33,7 +33,6 @@ var (
 // jetStreamServer is what *asynq.Server is to a Server, for tasks in a stream.
 type jetStreamServer struct {
 	*background
-	cfg       JetStreamConfig
 	consumers map[string]jetstream.Consumer // by queue
 }
 
@@ -51,21 +50,27 @@ func NewJetStreamServer(ctx context.Context, cfg JetStreamConfig) (*Server, erro
 	if err != nil {
 		return nil, err
 	}
-	s := &jetStreamServer{background: newBackground(stream, cfg), cfg: cfg, consumers: map[string]jetstream.Consumer{}}
+	s := &jetStreamServer{newBackground(stream, cfg), map[string]jetstream.Consumer{}}
 	for queue := range cfg.Queues {
-		s.consumers[queue], err = stream.stream.CreateOrUpdateConsumer(ctx, jetstream.ConsumerConfig{
-			Durable:       natsx.Token(queue),
-			FilterSubject: stream.subject(StatePending, queue, "") + ">",
-			AckPolicy:     jetstream.AckExplicitPolicy,
-			AckWait:       cfg.ackWait,
-			MaxAckPending: -1, // the workers of all servers together
-		})
-		if err != nil {
+		if s.consumers[queue], err = s.consumer(ctx, queue); err != nil {
 			stream.conn.Close()
 			return nil, fmt.Errorf("jobs: consumer of queue %q: %w", queue, err)
 		}
 	}
 	return &Server{inner: s, mux: asynq.NewServeMux()}, nil
+}
+
+// consumer makes what the workers of a queue read from when it is missing. Its
+// limits are for the workers of all servers together.
+func (s *jetStreamServer) consumer(ctx context.Context, queue string) (jetstream.Consumer, error) {
+	return s.stream.CreateOrUpdateConsumer(ctx, jetstream.ConsumerConfig{
+		Durable:       natsx.Token(queue),
+		FilterSubject: s.subject(StatePending, queue, "") + ">",
+		AckPolicy:     jetstream.AckExplicitPolicy,
+		AckWait:       s.cfg.ackWait,
+		MaxAckPending: -1,
+		MaxWaiting:    100_000, // idle workers; 512 by default, and NATS cannot change it later
+	})
 }
 
 // Start runs the workers: every queue has its share of the concurrency.
@@ -98,6 +103,10 @@ func (s *jetStreamServer) work(handler asynq.Handler, queue string) {
 		select {
 		case <-s.quit.Done():
 		case <-time.After(5 * time.Second):
+		}
+		// NATS may have come back without what it stored.
+		if _, err := s.create(s.quit); err == nil {
+			_, _ = s.consumer(s.quit, queue)
 		}
 	}
 }

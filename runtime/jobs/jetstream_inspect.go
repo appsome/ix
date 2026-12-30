@@ -190,8 +190,8 @@ func (i jetStreamInspector) move(queue, id string, to State, from ...State) erro
 			}
 		}
 		err = i.stream.DeleteMsg(ctx, msg.Sequence)
-		if errors.Is(err, jetstream.ErrMsgNotFound) {
-			err = nil // its time came
+		if to == StatePending && errors.Is(err, jetstream.ErrMsgDeleteUnsuccessful) {
+			err = nil // its time came just now
 		}
 		return err
 	}

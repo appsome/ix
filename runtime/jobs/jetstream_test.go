@@ -3,6 +3,7 @@ package jobs
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net"
 	"strings"
 	"sync"
@@ -220,30 +221,129 @@ func TestJetStream_ConcurrencyIsShared(t *testing.T) {
 }
 
 func TestJetStream_SurvivesARestartOfNATS(t *testing.T) {
-	t.Parallel()
-	storeDir := t.TempDir()
-	first := natstest.RunServer(t, func(o *server.Options) { o.StoreDir = storeDir })
-	cfg := JetStreamConfig{NATS: natsx.Config{URL: first.ClientURL()}, Prefix: "app.jobs"}
-	client := must(NewJetStreamClient(t.Context(), cfg))(t)
-	defer client.Close()
-	s := must(NewJetStreamServer(t.Context(), cfg))(t)
-	ran := make(chan string, 10)
-	s.Handle("x", func(_ context.Context, task *Task) error { ran <- string(task.Payload()); return nil })
-	start(t, s)
-	enqueue(t, client, "x", "before")
-	receive(t, "the task before", ran)
-	enqueue(t, client, "x", "delayed", Delay(2*time.Second))
+	for name, keeps := range map[string]bool{"with its storage": true, "without": false} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			storeDir := t.TempDir()
+			first := natstest.RunServer(t, func(o *server.Options) { o.StoreDir = storeDir })
+			cfg := JetStreamConfig{NATS: natsx.Config{URL: first.ClientURL()}, Prefix: "app.jobs"}
+			client := must(NewJetStreamClient(t.Context(), cfg))(t)
+			defer client.Close()
+			s := must(NewJetStreamServer(t.Context(), cfg))(t)
+			ran := make(chan string, 10)
+			s.Handle("x", func(_ context.Context, task *Task) error { ran <- string(task.Payload()); return nil })
+			start(t, s)
+			enqueue(t, client, "x", "before")
+			receive(t, "the task before", ran)
+			enqueue(t, client, "x", "delayed", Delay(2*time.Second))
 
-	port := first.Addr().(*net.TCPAddr).Port
-	first.Shutdown()
-	first.WaitForShutdown()
-	natstest.RunServer(t, func(o *server.Options) {
-		o.Port, o.StoreDir = port, storeDir
+			port := first.Addr().(*net.TCPAddr).Port
+			first.Shutdown()
+			first.WaitForShutdown()
+			natstest.RunServer(t, func(o *server.Options) {
+				o.Port = port
+				if keeps {
+					o.StoreDir = storeDir
+				}
+			})
+			eventually(t, "NATS takes tasks again", func() bool {
+				_, err := client.Enqueue(t.Context(), NewTask("x", []byte("after")))
+				return err == nil
+			})
+			got := receive(t, "a task", ran)
+			if keeps {
+				got += " " + receive(t, "a task", ran)
+			}
+			if got != "after" && (!keeps || got != "after delayed" && got != "delayed after") {
+				t.Errorf("got %s", got)
+			}
+		})
+	}
+}
+
+func TestJetStream_PrefixesStayApart(t *testing.T) {
+	t.Parallel()
+	dot := natsBackend(t, func(cfg *JetStreamConfig) { cfg.Prefix = "a.b" })
+	defer dot.Close()
+	line := must(NewJetStreamClient(t.Context(), JetStreamConfig{
+		NATS:   natsx.Config{URL: dot.Client.inner.(*taskStream).conn.ConnectedUrl()},
+		Prefix: "a_b",
+	}))(t)
+	defer line.Close()
+	enqueue(t, dot.Client, "x", "")
+	enqueue(t, line, "x", "")
+	if c := dot.counts(t, "default"); c != "size 1, pending 1" {
+		t.Error(c)
+	}
+}
+
+func TestJetStream_ManyIdleWorkers(t *testing.T) {
+	t.Parallel()
+	b := natsBackend(t)
+	defer b.Close()
+	s := b.server(t, nil)
+	defer kill(s)
+	consumer := s.inner.(*jetStreamServer).consumers["default"]
+	var wg sync.WaitGroup
+	for range 600 { // NATS allows 512 when nobody says otherwise
+		wg.Go(func() {
+			if _, err := consumer.Next(jetstream.FetchMaxWait(2 * time.Second)); !errors.Is(err, nats.ErrTimeout) {
+				t.Error(err)
+			}
+		})
+	}
+	wg.Wait()
+}
+
+func TestJetStream_ArchiveKeepsTheNewest(t *testing.T) {
+	t.Parallel()
+	b := natsBackend(t)
+	defer b.Close()
+	stream := b.Client.inner.(*taskStream)
+	for i := range archiveMax {
+		if _, err := stream.js.PublishAsync(stream.subject(StateArchived, "default", fmt.Sprint(i)), nil, jetstream.WithStallWait(20*time.Second)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	<-stream.js.PublishAsyncComplete()
+	id := enqueue(t, b.Client, "x", "", Delay(time.Hour)).ID()
+	enqueue(t, b.Client, "x", "", Queue("other"), Delay(time.Hour))
+	if err := b.ArchiveTask("default", id); err != nil {
+		t.Fatal(err)
+	}
+	if c := b.counts(t, "default") + "; " + b.counts(t, "other"); c != "size 10000, archived 10000; size 1, scheduled 1" {
+		t.Error(c)
+	}
+	if first := must(b.ListTasks("default", StateArchived, 1, 1))(t); first[0].ID != "1" {
+		t.Errorf("the oldest is still there: %+v", first[0])
+	}
+}
+
+// The largest task that is accepted has room for all that is added when it fails.
+func TestJetStream_LargestTaskFails(t *testing.T) {
+	t.Parallel()
+	b := natsBackend(t, func(cfg *JetStreamConfig) {
+		cfg.retryDelay = func(int) time.Duration { return time.Millisecond }
 	})
-	enqueue(t, client, "x", "after")
-	got := []string{receive(t, "a task", ran), receive(t, "a task", ran)}
-	if all := strings.Join(got, " "); all != "after delayed" && all != "delayed after" {
-		t.Errorf("got %s", all)
+	defer b.Close()
+	s := b.server(t, nil)
+	s.Handle("big", func(context.Context, *Task) error { return errors.New("why" + strings.Repeat("\x00", 2000)) })
+	start(t, s)
+
+	stream := b.Client.inner.(*taskStream)
+	id := strings.Repeat("x", natsx.MaxSubject-len(stream.subject(StateScheduled, "default", "")))
+	payload := make([]byte, stream.conn.MaxPayload()-headroom)
+	if _, err := b.Client.Enqueue(t.Context(), NewTask("big", payload), TaskID(id), MaxRetry(1)); err != nil {
+		t.Fatal(err)
+	}
+	if task := b.waitState(t, StateArchived, "default", id); !strings.HasPrefix(task.LastErr, "why") {
+		t.Errorf("the archive does not say why: %.80q", task.LastErr)
+	}
+	if _, err := b.Client.Enqueue(t.Context(), NewTask("big", append(payload, 0))); err == nil || !strings.Contains(err.Error(), "payload") {
+		t.Errorf("one byte more: %v", err)
+	}
+	if _, err := b.Client.Enqueue(t.Context(), NewTask("big", nil), TaskID(id+"x")); err == nil {
+		t.Error("an id with one character more is accepted")
 	}
 }
 
@@ -280,6 +380,33 @@ func TestJetStreamInspector_ActiveAndPending(t *testing.T) {
 		t.Errorf("%s runs after a, and b is deleted", got)
 	}
 	finish <- true
+}
+
+// late is a stream in which the time of a task comes just before it is deleted.
+type late struct{ jetstream.Stream }
+
+func (l late) DeleteMsg(ctx context.Context, seq uint64) error {
+	_ = l.Stream.DeleteMsg(ctx, seq)
+	return l.Stream.DeleteMsg(ctx, seq)
+}
+
+func TestJetStreamInspector_TaskBecomesDue(t *testing.T) {
+	t.Parallel()
+	b := natsBackend(t)
+	defer b.Close()
+	stream := *b.Client.inner.(*taskStream)
+	stream.stream = late{stream.stream}
+	i := jetStreamInspector{&stream}
+	id := func() string { return enqueue(t, b.Client, "x", "", Delay(time.Hour)).ID() }
+	if err := i.RunTask("default", id()); err != nil {
+		t.Errorf("it runs, as asked: %v", err)
+	}
+	if err := i.DeleteTask("default", id()); err == nil {
+		t.Error("it runs, and the operator believes that it is deleted")
+	}
+	if err := i.ArchiveTask("default", id()); err == nil {
+		t.Error("it runs, and the operator believes that it is archived")
+	}
 }
 
 func TestJetStreamScheduler_ReplicasFireOnce(t *testing.T) {
@@ -380,6 +507,7 @@ func TestJetStream_BadConfig(t *testing.T) {
 	for name, cfg := range map[string]JetStreamConfig{
 		"no prefix":    {NATS: natsx.Config{URL: url}},
 		"a wildcard":   {NATS: natsx.Config{URL: url}, Prefix: "app.>"},
+		"a star":       {NATS: natsx.Config{URL: url}, Prefix: "app.*"},
 		"no JetStream": {NATS: natsx.Config{URL: noJetStream}, Prefix: "app.jobs"},
 	} {
 		if _, err := NewJetStreamServer(t.Context(), cfg); err == nil || !strings.HasPrefix(err.Error(), "jobs: ") {
