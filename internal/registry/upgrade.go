@@ -1,12 +1,9 @@
 package registry
 
 import (
-	"encoding/json"
 	"fmt"
 	"os"
-	"os/exec"
 	"path/filepath"
-	"slices"
 )
 
 // FileStatus is the outcome of upgrading a single file.
@@ -164,12 +161,12 @@ func Upgrade(root string, m *Manifest, lock *Lockfile, b *Block, opts UpgradeOpt
 		if prev.Runtime != nil {
 			res.RuntimeFrom = prev.Runtime.Version
 		}
-		if res.RuntimeFrom != res.RuntimeTo {
-			res.RuntimeBumped = true
-			if !opts.DryRun && opts.RunHooks {
-				if cmd := raiseRuntime(root, b.Runtime); cmd != "" {
-					_ = runHookCmd(root, cmd, opts.Logf)
-				}
+		res.RuntimeBumped = res.RuntimeFrom != res.RuntimeTo
+		if !opts.DryRun && opts.RunHooks {
+			// Also without a bump: the lock has the new version even when an earlier
+			// "go get" failed.
+			if cmd := raiseRuntime(root, b.Runtime); cmd != "" {
+				_ = runHookCmd(root, cmd+" && go mod tidy", opts.Logf)
 			}
 		}
 	}
@@ -203,31 +200,11 @@ func raiseRuntime(root string, dep *RuntimeDep) string {
 	if dep == nil {
 		return ""
 	}
-	cmd := exec.Command("go", "mod", "edit", "-json")
-	cmd.Dir = root
-	out, err := cmd.Output()
-	if err != nil {
-		return "" // no go.mod or no go: the hooks after this say so
+	have, _, err := GoModRequire(root, dep.Module)
+	if err != nil || have == "" || CompareVersions(have, dep.Version) >= 0 {
+		return "" // without a go.mod the hooks after this fail and say so
 	}
-	var mod struct {
-		Require []struct{ Path, Version string }
-	}
-	if err := json.Unmarshal(out, &mod); err != nil {
-		return ""
-	}
-	for _, r := range mod.Require {
-		if r.Path == dep.Module && slices.Compare(release(r.Version), release(dep.Version)) < 0 {
-			return "go get " + dep.Module + "@" + dep.Version
-		}
-	}
-	return ""
-}
-
-// release returns the three numbers of a version like v0.6.0 or v0.6.0-rc.1.
-func release(version string) []int {
-	n := make([]int, 3)
-	_, _ = fmt.Sscanf(version, "v%d.%d.%d", &n[0], &n[1], &n[2])
-	return n
+	return "go get " + dep.Module + "@" + dep.Version
 }
 
 func renderAndRunHooks(root string, hooks []string, vars map[string]any, logf func(string, ...any)) {
