@@ -6,13 +6,18 @@
 # Built with the standard library flag package, matching the ix CLI's own style
 # (no cobra), so it adds no new external dependency.
 name: admin-cli
-version: 0.1.0
+version: 0.1.1
 category: infra
 summary: CLI for user/role/policy management.
 
 requires:
   - core-schema
   - authz
+
+runtime:
+  module: github.com/appsome/ix/runtime
+  version: v0.6.0
+  packages: [authz]
 
 vars:
   - { name: Module, from: module }   # generated project's go module path

@@ -2,7 +2,7 @@
 # service, and a one-shot Atlas migrations job. Templatized and trimmed to the
 # ix default service set.
 name: compose
-version: 0.1.0
+version: 0.1.2
 category: infra
 summary: "docker-compose: postgres(+postgis), api service, one-shot migrations."
 

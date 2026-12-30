@@ -161,10 +161,12 @@ func Upgrade(root string, m *Manifest, lock *Lockfile, b *Block, opts UpgradeOpt
 		if prev.Runtime != nil {
 			res.RuntimeFrom = prev.Runtime.Version
 		}
-		if res.RuntimeFrom != res.RuntimeTo {
-			res.RuntimeBumped = true
-			if !opts.DryRun && opts.RunHooks {
-				_ = runGoGet(root, b.Runtime.Module, b.Runtime.Version, opts.Logf)
+		res.RuntimeBumped = res.RuntimeFrom != res.RuntimeTo
+		if !opts.DryRun && opts.RunHooks {
+			// Also without a bump: the lock has the new version even when an earlier
+			// "go get" failed.
+			if cmd := raiseRuntime(root, b.Runtime); cmd != "" {
+				_ = runHookCmd(root, cmd+" && go mod tidy", opts.Logf)
 			}
 		}
 	}
@@ -190,13 +192,19 @@ func Upgrade(root string, m *Manifest, lock *Lockfile, b *Block, opts UpgradeOpt
 	return res, nil
 }
 
-func runGoGet(root, module, version string, logf func(string, ...any)) error {
-	target := module
-	if version != "" {
-		target = module + "@" + version
+// raiseRuntime returns the command that raises the project to the runtime version
+// a block needs, or "" when there is nothing to do: "go mod tidy" keeps an older
+// version, and "go get" would lower a newer one that another block needs. A
+// project without the module gets the newest version from "go mod tidy".
+func raiseRuntime(root string, dep *RuntimeDep) string {
+	if dep == nil {
+		return ""
 	}
-	logf("  $ go get %s", target)
-	return runHookCmd(root, "go get "+target, logf)
+	have, _, err := GoModRequire(root, dep.Module)
+	if err != nil || have == "" || CompareVersions(have, dep.Version) >= 0 {
+		return "" // without a go.mod the hooks after this fail and say so
+	}
+	return "go get " + dep.Module + "@" + dep.Version
 }
 
 func renderAndRunHooks(root string, hooks []string, vars map[string]any, logf func(string, ...any)) {

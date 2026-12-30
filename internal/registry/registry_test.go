@@ -1,6 +1,7 @@
 package registry
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -283,5 +284,83 @@ func TestManifestRoundTrip(t *testing.T) {
 	}
 	if found != root {
 		t.Errorf("FindProjectRoot = %q, want %q", found, root)
+	}
+}
+
+// A block must raise an older runtime, which "go mod tidy" would keep, and must
+// not lower a newer one.
+func TestInstall_RaisesRuntime(t *testing.T) {
+	b, err := LoadBlock("admin-cli")
+	if err != nil {
+		t.Fatal(err)
+	}
+	b.Runtime.Version = "v0.6.0"
+	const get = "$ go get github.com/appsome/ix/runtime@v0.6.0"
+	for require, want := range map[string]bool{
+		"":                                     false,
+		"v0.5.0":                               true,
+		"v0.6.0-rc.1":                          true,
+		"v0.6.0":                               false,
+		"v0.10.0":                              false,
+		"v1.0.0":                               false,
+		"v0.5.1-0.20260101000000-0123456789ab": true,
+	} {
+		root := t.TempDir()
+		mod := "module example.com/app\n\ngo 1.25.0\n"
+		if require != "" {
+			mod += "\nrequire github.com/appsome/ix/runtime " + require + "\n"
+		}
+		if err := os.WriteFile(filepath.Join(root, "go.mod"), []byte(mod), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		var log strings.Builder
+		_, err := Install(root, DefaultManifest("example.com/app", false), &Lockfile{Version: 1, Blocks: map[string]LockBlock{}}, b,
+			InstallOptions{Logf: func(format string, args ...any) { fmt.Fprintf(&log, format+"\n", args...) }})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := strings.Contains(log.String(), get); got != want {
+			t.Errorf("runtime %q: go get = %v, want %v\n%s", require, got, want, log.String())
+		}
+	}
+}
+
+// The lock gets the new version even when "go get" failed, so the next upgrade
+// has to look at go.mod. "go get" alone leaves go.sum without the dependencies
+// that are new in the runtime.
+func TestUpgrade_RaisesRuntime(t *testing.T) {
+	b, err := LoadBlock("admin-cli")
+	if err != nil {
+		t.Fatal(err)
+	}
+	b.Runtime.Version = "v0.6.0"
+
+	bin, root := t.TempDir(), t.TempDir()
+	calls := filepath.Join(bin, "calls")
+	fakeGo := "#!/bin/sh\necho \"$*\" >> '" + calls + "'\nexit $FAKE_GO_EXIT\n"
+	if err := os.WriteFile(filepath.Join(bin, "go"), []byte(fakeGo), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+	lock := &Lockfile{Version: 1, Blocks: map[string]LockBlock{"admin-cli": {Version: "0.1.0"}}}
+	const get = "get github.com/appsome/ix/runtime@v0.6.0\n"
+	for _, step := range []struct{ name, have, exit, want string }{
+		{"no network", "v0.5.0", "1", get},
+		{"again", "v0.5.0", "0", get + "mod tidy\n"},
+		{"up to date", "v0.6.0", "0", ""},
+	} {
+		t.Setenv("FAKE_GO_EXIT", step.exit)
+		_ = os.Remove(calls)
+		mod := "module example.com/app\n\nrequire github.com/appsome/ix/runtime " + step.have + "\n"
+		if err := os.WriteFile(filepath.Join(root, "go.mod"), []byte(mod), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := Upgrade(root, DefaultManifest("example.com/app", false), lock, b, UpgradeOptions{RunHooks: true}); err != nil {
+			t.Fatal(err)
+		}
+		if got, _ := os.ReadFile(calls); string(got) != step.want {
+			t.Errorf("%s: go ran with %q, want %q", step.name, got, step.want)
+		}
 	}
 }

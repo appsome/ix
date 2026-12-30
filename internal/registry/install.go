@@ -134,7 +134,10 @@ func Install(root string, m *Manifest, lock *Lockfile, b *Block, opts InstallOpt
 	lock.Blocks[b.Name] = lb
 
 	// Hooks may reference template vars (e.g. the entity name), so render them.
-	hooks := make([]string, 0, len(b.Hooks.PostAdd))
+	hooks := make([]string, 0, len(b.Hooks.PostAdd)+1)
+	if cmd := raiseRuntime(root, b.Runtime); cmd != "" {
+		hooks = append(hooks, cmd)
+	}
 	for _, h := range b.Hooks.PostAdd {
 		rendered, err := renderString("hook", h, vars)
 		if err != nil {

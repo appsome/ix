@@ -208,7 +208,165 @@ func TestValidate_GenerateAndBuild(t *testing.T) {
 	if out, err := runTool(p.root, "go", "build", "./..."); err != nil {
 		t.Errorf("go build ./... failed on the generated project:\n%s", out)
 	}
+
+	// 5. the vendored code does what the READMEs of its blocks say.
+	for path, src := range map[string]string{
+		"internal/authz/tree_test.go":    authzTreeTest,
+		"internal/auth/optional_test.go": optionalAuthTest,
+		"cmd/admin-cli/role_test.go":     adminRoleTest,
+	} {
+		if err := os.WriteFile(filepath.Join(p.root, path), []byte(src), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if out, err := runTool(p.root, "go", "test", "./internal/authz/", "./internal/auth/", "./cmd/admin-cli/"); err != nil {
+		t.Errorf("tests failed on the generated project:\n%s", out)
+	}
 }
+
+// The audit log names the caller of a request behind OptionalAuthMiddleware.
+const optionalAuthTest = `package auth
+
+import (
+	"context"
+	"net/http"
+	"net/http/httptest"
+	"testing"
+
+	runtimeauth "github.com/appsome/ix/runtime/auth"
+	runtimeauthz "github.com/appsome/ix/runtime/authz"
+)
+
+type subjects []string
+
+func (s *subjects) CreateAuditLog(_ context.Context, e runtimeauthz.AuditLogEntry) error {
+	*s = append(*s, e.Subject)
+	return nil
+}
+
+func TestOptionalAuthMiddlewareNamesCaller(t *testing.T) {
+	var log subjects
+	svc, err := runtimeauthz.NewInMemoryServiceForTesting(runtimeauthz.WithAuditor(&log))
+	if err != nil {
+		t.Fatal(err)
+	}
+	ts := runtimeauth.NewTokenService("test-secret")
+	token, _, err := ts.IssueAccessToken(Claims{UserID: 7, Email: "a@example.com"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	h := OptionalAuthMiddleware(ts)(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+		if _, err := svc.AddGroupingPolicy(r.Context(), runtimeauthz.GroupingRow{User: "bob", Role: "editor", Domain: "org-1"}); err != nil {
+			t.Error(err)
+		}
+	}))
+	r := httptest.NewRequest("POST", "/query", nil)
+	r.Header.Set("Authorization", "Bearer "+token)
+	h.ServeHTTP(httptest.NewRecorder(), r)
+	if len(log) != 1 || log[0] != "user:7" {
+		t.Errorf("audit subjects = %q, want user:7", log)
+	}
+}
+`
+
+// A role in a tenant is in the table in one form only, and remove leaves none.
+const adminRoleTest = `package main
+
+import (
+	"context"
+	"strings"
+	"testing"
+
+	runtimeauthz "github.com/appsome/ix/runtime/authz"
+)
+
+func TestRole(t *testing.T) {
+	for _, tc := range []struct{ tree, cmds, want string }{
+		{"true", "assign org-1", "org-1"},
+		{"true", "assign org-1 --exact", "org-1!"},
+		{"true", "assign org-1!", "org-1!"},
+		{"true", "assign org-1, assign org-1 --exact", "org-1!"},
+		{"true", "assign org-1 --exact, assign org-1", "org-1"},
+		{"true", "assign org-1 --exact, remove org-1", ""},
+		{"true", "assign org-1 --exact, remove org-1!", ""},
+		{"true", "assign org-1, assign org-2 --exact, remove org-1", "org-2!"},
+		{"true", "assign *", "*"},
+		{"true", "assign *, remove *", ""},
+		{"true", "assign * --exact", "error"},
+		{"true", "assign *, remove *!", "* error"},
+		{"", "assign org-1, assign org-1 --exact", "org-1 error"},
+		{"", "assign org-1, remove org-1", ""},
+	} {
+		t.Setenv("AUTHZ_TREE", tc.tree)
+		svc, err := runtimeauthz.NewInMemoryServiceForTesting()
+		if err != nil {
+			t.Fatal(err)
+		}
+		failed := ""
+		for _, cmd := range strings.Split(tc.cmds, ", ") {
+			f := strings.Fields(cmd)
+			if err := roleCmd(context.Background(), svc, append([]string{f[0], "--user", "u", "--role", "r", "--dom"}, f[1:]...)); err != nil {
+				failed = "error"
+			}
+		}
+		rows, err := svc.ListGroupingPolicies()
+		if err != nil {
+			t.Fatal(err)
+		}
+		var got []string
+		for _, r := range rows {
+			got = append(got, string(r.Domain))
+		}
+		if failed != "" {
+			got = append(got, failed)
+		}
+		if got := strings.Join(got, " "); got != tc.want {
+			t.Errorf("AUTHZ_TREE=%q %s: %q, want %q", tc.tree, tc.cmds, got, tc.want)
+		}
+	}
+}
+`
+
+const authzTreeTest = `package authz
+
+import (
+	"context"
+	"testing"
+
+	runtimeauthz "github.com/appsome/ix/runtime/authz"
+)
+
+func TestTree(t *testing.T) {
+	ctx := context.Background()
+	if err := Tree.Replace(map[string]string{"child": "parent"}); err != nil {
+		t.Fatal(err)
+	}
+	for value, want := range map[string]bool{"": false, "false": false, "true": true} {
+		t.Setenv("AUTHZ_TREE", value)
+		opts, err := Options()
+		if err != nil {
+			t.Fatal(err)
+		}
+		s, err := runtimeauthz.NewInMemoryServiceForTesting(opts...)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := s.AddPolicy(ctx, runtimeauthz.PolicyRow{Subject: "editor", Domain: "*", Resource: "/x", Action: "GET"}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := s.AddGroupingPolicy(ctx, runtimeauthz.GroupingRow{User: "alice", Role: "editor", Domain: "parent"}); err != nil {
+			t.Fatal(err)
+		}
+		if got, err := s.Enforce(ctx, "alice", "child", "/x", "GET"); err != nil || got != want {
+			t.Errorf("AUTHZ_TREE=%q: %v, %v", value, got, err)
+		}
+	}
+	t.Setenv("AUTHZ_TREE", "maybe")
+	if _, err := Options(); err == nil {
+		t.Error("a bad AUTHZ_TREE is accepted")
+	}
+}
+`
 
 func isNetworkErr(out string) bool {
 	for _, sig := range []string{
