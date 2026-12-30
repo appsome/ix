@@ -56,6 +56,30 @@ func TestRequireAuthz(t *testing.T) {
 	}
 }
 
+type stubTokens struct{ claims auth.Claims }
+
+func (s stubTokens) ValidateToken(string) (*auth.Claims, error) { return &s.claims, nil }
+
+func TestAuthMiddlewareNamesTheActor(t *testing.T) {
+	t.Parallel()
+	for want, claims := range map[string]auth.Claims{
+		"user:42": {UserID: 42, Email: "a@b.c"},
+		"user:7":  {UserID: 42, ActorID: 7},
+		"":        {},
+	} {
+		r := httptest.NewRequest(http.MethodGet, "/", nil)
+		r.Header.Set("Authorization", "Bearer x")
+		AuthMiddleware(stubTokens{claims})(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+			if got := authz.ActorFrom(r.Context()); got != want {
+				t.Errorf("actor = %q, want %q", got, want)
+			}
+			if c, ok := GetClaims(r); !ok || c.UserID != claims.UserID {
+				t.Errorf("claims = %v, %v", c, ok)
+			}
+		})).ServeHTTP(httptest.NewRecorder(), r)
+	}
+}
+
 func TestResolveDomain(t *testing.T) {
 	t.Parallel()
 

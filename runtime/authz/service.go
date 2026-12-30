@@ -6,6 +6,8 @@ import (
 	_ "embed"
 	"errors"
 	"fmt"
+	"slices"
+	"strings"
 
 	sqladapter "github.com/Blank-Xu/sql-adapter"
 	psqlwatcher "github.com/IguteChung/casbin-psql-watcher"
@@ -49,6 +51,8 @@ type Service struct {
 	auditor  Auditor
 	model    string
 	watcher  PolicyWatcher
+
+	ancestors func(domain string) []string
 }
 
 // Option configures a Service at construction time.
@@ -74,6 +78,18 @@ func WithAuditor(a Auditor) Option {
 // invoked from Service.Close().
 func WithWatcher(w PolicyWatcher) Option {
 	return func(s *Service) { s.watcher = w }
+}
+
+// WithAncestors makes a role granted in a domain valid in the domains below it.
+// ancestors returns the domains above the given one, always in the same order;
+// Tree.Ancestors fits. It is called on every check, so a changed tree is in force
+// at once.
+//
+// With this option a role granted in CrossTenantDomain is valid in every
+// domain but "", and one granted in ExactDomain(d) in d and not below. Without it a
+// role is valid only in the very domain it was granted in.
+func WithAncestors(ancestors func(domain string) []string) Option {
+	return func(s *Service) { s.ancestors = ancestors }
 }
 
 // NewService creates an enforcer backed by db. Sharing the same *sql.DB as the
@@ -151,6 +167,17 @@ func newServiceFromAdapter(adapter persist.Adapter, opts ...Option) (*Service, e
 		return nil, fmt.Errorf("authz: failed to construct enforcer: %w", err)
 	}
 
+	if svc.ancestors != nil {
+		rm := enforcer.GetNamedRoleManager("g")
+		if rm == nil {
+			return nil, errors.New("authz: WithAncestors needs a model with the role definition g")
+		}
+		enforcer.SetNamedRoleManager("g", &treeRoleManager{RoleManager: rm, ancestors: svc.ancestors})
+		if err := enforcer.BuildRoleLinks(); err != nil {
+			return nil, fmt.Errorf("authz: failed to build role links: %w", err)
+		}
+	}
+
 	svc.enforcer = enforcer
 	return svc, nil
 }
@@ -207,11 +234,24 @@ func (s *Service) Enforce(ctx context.Context, sub Subject, dom Domain, obj Reso
 		return false, nil
 	}
 
-	allowed, err := s.enforcer.Enforce(string(sub), string(dom), string(obj), string(act), DefaultCondition)
-	if err != nil {
-		return false, fmt.Errorf("authz: enforce failed: %w", err)
+	// The enforcer asks for the ancestors once per role. When they change in
+	// between, the answer may mix two trees and be one that neither gives.
+	// shortcut: ancestors that change and are the same again within one check go
+	// unnoticed; compare a version of the tree if domains ever move that fast.
+	for range 10 {
+		var before []string
+		if s.ancestors != nil {
+			before = s.ancestors(string(dom))
+		}
+		allowed, err := s.enforcer.Enforce(string(sub), string(dom), string(obj), string(act), DefaultCondition)
+		if err != nil {
+			return false, fmt.Errorf("authz: enforce failed: %w", err)
+		}
+		if s.ancestors == nil || slices.Equal(before, s.ancestors(string(dom))) {
+			return allowed, nil
+		}
 	}
-	return allowed, nil
+	return false, fmt.Errorf("authz: enforce failed: the ancestors of %q are different at every call", dom)
 }
 
 // AddPolicy inserts a `p` row. Condition defaults to DefaultCondition and
@@ -227,7 +267,7 @@ func (s *Service) AddPolicy(ctx context.Context, row PolicyRow) (bool, error) {
 		return false, fmt.Errorf("authz: add policy failed: %w", err)
 	}
 	if added {
-		s.audit(ctx, AuditActionPolicyAdded, EntityTypePolicy, policyEntityID(row), policyChanges(row))
+		s.audit(ctx, AuditActionPolicyAdded, EntityTypePolicy, policyEntityID(row), row.Domain, policyChanges(row))
 	}
 	return added, nil
 }
@@ -244,7 +284,7 @@ func (s *Service) RemovePolicy(ctx context.Context, row PolicyRow) (bool, error)
 		return false, fmt.Errorf("authz: remove policy failed: %w", err)
 	}
 	if removed {
-		s.audit(ctx, AuditActionPolicyRemoved, EntityTypePolicy, policyEntityID(row), policyChanges(row))
+		s.audit(ctx, AuditActionPolicyRemoved, EntityTypePolicy, policyEntityID(row), row.Domain, policyChanges(row))
 	}
 	return removed, nil
 }
@@ -259,7 +299,7 @@ func (s *Service) AddGroupingPolicy(ctx context.Context, row GroupingRow) (bool,
 		return false, fmt.Errorf("authz: add grouping policy failed: %w", err)
 	}
 	if added {
-		s.audit(ctx, AuditActionGroupingAdded, EntityTypeGrouping, groupingEntityID(row), groupingChanges(row))
+		s.audit(ctx, AuditActionGroupingAdded, EntityTypeGrouping, groupingEntityID(row), row.Domain, groupingChanges(row))
 	}
 	return added, nil
 }
@@ -274,7 +314,7 @@ func (s *Service) RemoveGroupingPolicy(ctx context.Context, row GroupingRow) (bo
 		return false, fmt.Errorf("authz: remove grouping policy failed: %w", err)
 	}
 	if removed {
-		s.audit(ctx, AuditActionGroupingRemoved, EntityTypeGrouping, groupingEntityID(row), groupingChanges(row))
+		s.audit(ctx, AuditActionGroupingRemoved, EntityTypeGrouping, groupingEntityID(row), row.Domain, groupingChanges(row))
 	}
 	return removed, nil
 }
@@ -316,6 +356,8 @@ func (s *Service) ListPolicies() ([]PolicyRow, error) {
 
 // GetRolesForUser returns the roles assigned to user within domain. An empty
 // domain falls back to Casbin's no-domain lookup (every role for the user).
+// Roles that WithAncestors makes valid from another domain are not listed, nor
+// are the ones granted in ExactDomain(domain): ask for that domain as well.
 func (s *Service) GetRolesForUser(user Subject, domain Domain) ([]Subject, error) {
 	if s == nil || s.enforcer == nil {
 		return nil, errors.New("authz: enforcer is not initialised")
@@ -368,7 +410,7 @@ func (s *Service) ListGroupingPolicies() ([]GroupingRow, error) {
 // audit records a policy mutation through the injected Auditor. No-op when no
 // auditor is wired. Audit errors are swallowed: a failed audit write must not
 // break a successful policy mutation.
-func (s *Service) audit(ctx context.Context, action, entityType, entityID string, changes map[string]any) {
+func (s *Service) audit(ctx context.Context, action, entityType, entityID string, domain Domain, changes map[string]any) {
 	if s.auditor == nil {
 		return
 	}
@@ -377,6 +419,8 @@ func (s *Service) audit(ctx context.Context, action, entityType, entityID string
 		EntityType: entityType,
 		EntityID:   entityID,
 		Changes:    changes,
+		Subject:    ActorFrom(ctx),
+		Domain:     strings.TrimSuffix(string(domain), exactSuffix),
 	})
 }
 
