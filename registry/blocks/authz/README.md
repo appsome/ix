@@ -47,3 +47,23 @@ By default a role is valid only in the tenant it was granted in. With
 
 Look at the roles granted in `*` before you turn the tree on: they reach
 further then.
+
+`AUTHZ_TREE` has to reach the server. The `compose` block passes it on from
+`.env` since version 0.1.2; with the `helm` block set it under `env`.
+
+### Acting on a tenant below
+
+The tree lets a role from `org-1` count in a request for a tenant below. Which
+tenant a request is for is another question. Behind `Authenticate`,
+`RequireAuthz` takes only the org of the token and answers 404 to an `X-Tenant`
+with another one. To let the people of `org-1` act on the tenants below it:
+
+```go
+inScope := func(_ context.Context, org, target string) (bool, error) {
+	return authz.Tree.IsAncestorOrSelf(org, target), nil
+}
+r.With(middleware.RequireAuthzPrincipal(authzService, "/widgets", "GET", inScope))
+```
+
+The token needs the scope `subtree` as well (`auth.OrgScopeSubtree`). Tokens of
+the `auth-jwt` block never have it.

@@ -11,7 +11,7 @@
     { "name": "jobs",           "version": "0.1.1", "category": "runtime-glue", "summary": "Asynq (Redis) background task queue + worker binary; optional admin via jobs-admin." },
     { "name": "admin-cli",      "version": "0.1.1", "category": "infra",        "summary": "CLI for user/role/policy management." },
     { "name": "docker",         "version": "0.1.1", "category": "infra",        "summary": "Multi-service Dockerfiles + dev hot-reload (air)." },
-    { "name": "compose",        "version": "0.1.1", "category": "infra",        "summary": "docker-compose: postgres(+postgis), redis, services, migrations." },
+    { "name": "compose",        "version": "0.1.2", "category": "infra",        "summary": "docker-compose: postgres(+postgis), redis, services, migrations." },
     { "name": "helm",           "version": "0.2.0", "category": "infra",        "summary": "Helm chart: api Deployment/Service/Ingress/HPA, migrations hook, optional jobs worker." },
     { "name": "ci-github",      "version": "0.1.0", "category": "infra",        "summary": "GitHub Actions: lint/test/build/security/deploy." },
     { "name": "ci-gitlab",      "version": "0.1.0", "category": "infra",        "summary": "GitLab CI: lint/test/build/security/deploy + pre-commit." },
