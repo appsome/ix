@@ -9,7 +9,8 @@
 // non-blocking attempt and counted (pubsub_dropped_total).
 //
 // No domain-specific topic constants are defined here: topics are plain strings
-// the project owns.
+// the project owns. Put an id after a colon ("session:42"): the counters are by
+// the part before it, and grow with the number of ids otherwise.
 package pubsub
 
 import (
@@ -73,7 +74,7 @@ func (b *InProcessBroker) Publish(ctx context.Context, topic string, payload []b
 		default:
 		}
 	}
-	published.WithLabelValues(topic).Inc()
+	count(published, topic)
 	b.deliver(topic, payload)
 	return nil
 }
@@ -102,7 +103,7 @@ func (b *InProcessBroker) deliver(topic string, payload []byte) {
 		default:
 			// Drop for this subscriber rather than blocking publishers,
 			// counted so a subscriber that falls behind is visible.
-			dropped.WithLabelValues(topic).Inc()
+			count(dropped, topic)
 		}
 	}
 }

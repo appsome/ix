@@ -44,12 +44,7 @@ func eachBackend(t *testing.T, test func(t *testing.T, on backend)) {
 				s.WaitForShutdown()
 			},
 			back: func() {
-				again, err := server.NewServer(&server.Options{Host: "127.0.0.1", Port: port, NoLog: true, NoSigs: true})
-				if err != nil {
-					t.Fatalf("NewServer: %v", err)
-				}
-				t.Cleanup(again.Shutdown)
-				go again.Start()
+				natstest.RunServer(t, func(o *server.Options) { o.Port = port })
 			},
 		})
 	})
@@ -137,6 +132,27 @@ func TestBrokers_APublishReachesEveryProcessOnce(t *testing.T) {
 		}
 		if n := testutil.ToFloat64(received.WithLabelValues(topicA)) - arrived; n != 2 {
 			t.Errorf("counted %v received, want 2: one in each process", n)
+		}
+	})
+}
+
+// A counter for every id would grow until the restart.
+func TestBrokers_TopicsWithIDsShareACounter(t *testing.T) {
+	eachBackend(t, func(t *testing.T, on backend) {
+		b := on.broker("app")
+		onLast := subscribe(t, b, "visit:3")
+		sent, arrived := testutil.ToFloat64(published.WithLabelValues("visit")), testutil.ToFloat64(received.WithLabelValues("visit"))
+
+		for _, topic := range []string{"visit:1", "visit:2", "visit:3"} {
+			publish(t, b, topic, topic)
+		}
+		expect(t, onLast, "visit:3")
+
+		if n := testutil.ToFloat64(published.WithLabelValues("visit")) - sent; n != 3 {
+			t.Errorf("counted %v published, want 3", n)
+		}
+		if n := testutil.ToFloat64(received.WithLabelValues("visit")) - arrived; n != 3 {
+			t.Errorf("counted %v received, want 3", n)
 		}
 	})
 }

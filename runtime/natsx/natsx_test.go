@@ -2,26 +2,44 @@ package natsx
 
 import (
 	"context"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/nats-io/nats-server/v2/server"
 	"github.com/nats-io/nats.go"
 	"github.com/nats-io/nats.go/jetstream"
+	"github.com/nats-io/nkeys"
 
 	"github.com/appsome/ix/runtime/natsx/natstest"
 )
 
-func TestConnectFromEnv(t *testing.T) {
-	t.Setenv("NATS_URL", natstest.RunServer(t).ClientURL())
-	t.Setenv("NATS_NAME", "widgets")
-	nc, err := Connect(context.Background(), ConfigFromEnv())
+func TestConfigFromEnv(t *testing.T) {
+	want := Config{URL: "url", Name: "name", CredsFile: "creds", NKeySeedFile: "seed", TLSCA: "ca", TLSCert: "cert", TLSKey: "key"}
+	for name, value := range map[string]string{
+		"NATS_URL": "url", "NATS_NAME": "name", "NATS_CREDS": "creds", "NATS_NKEY_SEED_FILE": "seed",
+		"NATS_TLS_CA": "ca", "NATS_TLS_CERT": "cert", "NATS_TLS_KEY": "key",
+	} {
+		t.Setenv(name, value)
+	}
+	if got := ConfigFromEnv(); got != want {
+		t.Errorf("got %+v, want %+v", got, want)
+	}
+}
+
+func TestConnect(t *testing.T) {
+	nc, err := Connect(context.Background(), Config{URL: natstest.RunServer(t).ClientURL(), Name: "widgets"})
 	if err != nil {
 		t.Fatal(err)
 	}
 	if nc.Opts.Name != "widgets" {
 		t.Errorf("name = %q", nc.Opts.Name)
+	}
+	// The client gives up after two minutes, or two refused logins, by default.
+	if nc.Opts.MaxReconnect != -1 || !nc.Opts.IgnoreAuthErrorAbort {
+		t.Errorf("reconnects %d times, ignores refused logins: %v; want forever", nc.Opts.MaxReconnect, nc.Opts.IgnoreAuthErrorAbort)
 	}
 	if err := Ping(context.Background(), nc); err != nil {
 		t.Error(err)
@@ -31,6 +49,35 @@ func TestConnectFromEnv(t *testing.T) {
 		t.Error("open after Close")
 	}
 	Close(nc) // a second time is harmless
+}
+
+func TestConnectWithAnNKey(t *testing.T) {
+	seedFile := func() (path, public string) {
+		user, err := nkeys.CreateUser()
+		if err != nil {
+			t.Fatal(err)
+		}
+		seed, _ := user.Seed()
+		public, _ = user.PublicKey()
+		path = filepath.Join(t.TempDir(), "seed")
+		if err := os.WriteFile(path, seed, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		return path, public
+	}
+	known, public := seedFile()
+	stranger, _ := seedFile()
+	url := natstest.RunServer(t, func(o *server.Options) { o.Nkeys = []*server.NkeyUser{{Nkey: public}} }).ClientURL()
+
+	nc, err := Connect(context.Background(), Config{URL: url, NKeySeedFile: known})
+	if err != nil {
+		t.Fatal(err)
+	}
+	Close(nc)
+	if nc, err := Connect(context.Background(), Config{URL: url, NKeySeedFile: stranger}); err == nil {
+		nc.Close()
+		t.Error("connected with the seed of a stranger")
+	}
 }
 
 func TestServerHasJetStream(t *testing.T) {
@@ -114,6 +161,7 @@ func TestConnectRefuses(t *testing.T) {
 	}{
 		"no URL":       {t.Context(), Config{}, "no URL"},
 		"bad URL":      {t.Context(), Config{URL: "nats://u:s3cret word@127.0.0.1:1"}, "bad URL"},
+		"nobody there": {t.Context(), Config{URL: "nats://u:s3cret@127.0.0.1:1,127.0.0.1:2"}, "127.0.0.1:1,127.0.0.1:2"},
 		"canceled":     {canceled, Config{URL: url}, "canceled"},
 		"credentials":  {t.Context(), Config{URL: url, CredsFile: missing}, missing},
 		"seed":         {t.Context(), Config{URL: url, NKeySeedFile: missing}, missing},

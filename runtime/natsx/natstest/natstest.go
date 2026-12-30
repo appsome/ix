@@ -9,17 +9,22 @@ import (
 )
 
 // RunServer starts a server with JetStream on a free port of 127.0.0.1 and stops
-// it at the end of the test. Connect to it with its ClientURL.
-func RunServer(t testing.TB) *server.Server {
+// it at the end of the test. Connect to it with its ClientURL. Each change is made to
+// the options before the start, for example to add a user.
+func RunServer(t testing.TB, changes ...func(*server.Options)) *server.Server {
 	t.Helper()
-	s, err := server.NewServer(&server.Options{
+	opts := &server.Options{
 		Host:      "127.0.0.1",
 		Port:      server.RANDOM_PORT,
 		JetStream: true,
 		StoreDir:  t.TempDir(),
 		NoLog:     true,
 		NoSigs:    true,
-	})
+	}
+	for _, change := range changes {
+		change(opts)
+	}
+	s, err := server.NewServer(opts)
 	if err != nil {
 		t.Fatalf("natstest: %v", err)
 	}

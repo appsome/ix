@@ -17,9 +17,9 @@ import (
 
 // NATSOptions configure NewNATSBroker.
 type NATSOptions struct {
-	// Conn is the connection to use, as natsx.Connect returns it. Required. It is
-	// the caller's: Close leaves it open.
-	Conn *nats.Conn
+	// Config says how to reach NATS, for example natsx.ConfigFromEnv(). Its URL is
+	// required.
+	Config natsx.Config
 	// Prefix namespaces the subjects, so deployments sharing one NATS do not hear
 	// each other: "app" for subjects like app.session%3A42. Required.
 	Prefix string
@@ -41,40 +41,31 @@ type NATSOptions struct {
 type NATSBroker struct {
 	local  *InProcessBroker
 	conn   *nats.Conn
-	sub    *nats.Subscription
 	prefix string // with the dot
 
 	closed chan struct{}
 	once   sync.Once
 }
 
-// NewNATSBroker subscribes to every subject under opts.Prefix and returns once
-// the server has accepted the subscription. The broker runs until ctx is
-// cancelled or Close is called.
+// NewNATSBroker connects, subscribes to every subject under opts.Prefix and
+// returns once the server has accepted the subscription. The broker runs until ctx
+// is cancelled or Close is called.
 func NewNATSBroker(ctx context.Context, opts NATSOptions) (*NATSBroker, error) {
-	if opts.Conn == nil {
-		return nil, errors.New("pubsub: nats connection required")
-	}
 	if strings.ContainsAny(opts.Prefix, "*>") {
 		return nil, fmt.Errorf("pubsub: nats prefix %q holds a wildcard (* >)", opts.Prefix)
 	}
+	conn, err := natsx.Connect(ctx, opts.Config)
+	if err != nil {
+		return nil, fmt.Errorf("pubsub: %w", err)
+	}
 	b := &NATSBroker{
 		local:  NewInProcessBroker(),
-		conn:   opts.Conn,
+		conn:   conn,
 		prefix: opts.Prefix + ".",
 		closed: make(chan struct{}),
 	}
-	var err error
-	// Subscribe refuses an empty prefix, and one with a space or an empty part.
-	if b.sub, err = b.conn.Subscribe(b.prefix+">", b.receive); err != nil {
-		return nil, fmt.Errorf("pubsub: nats subscribe %s>: %w", b.prefix, err)
-	}
-	err = b.Ping(ctx)
-	if err == nil {
-		err = b.refused()
-	}
-	if err != nil {
-		_ = b.sub.Unsubscribe()
+	if err := b.listen(ctx); err != nil {
+		conn.Close()
 		return nil, err
 	}
 	connected.Set(1)
@@ -84,11 +75,18 @@ func NewNATSBroker(ctx context.Context, opts NATSOptions) (*NATSBroker, error) {
 	return b, nil
 }
 
-// refused says whether the server has refused the subscription. The client keeps
-// that as the last error of the connection only, and the broker would hear nothing.
-func (b *NATSBroker) refused() error {
-	err := b.conn.LastError()
-	if errors.Is(err, nats.ErrPermissionViolation) && strings.Contains(err.Error(), `"`+b.sub.Subject+`"`) {
+// listen subscribes and returns once the server has answered.
+func (b *NATSBroker) listen(ctx context.Context) error {
+	// Subscribe refuses an empty prefix, and one with a space or an empty part.
+	if _, err := b.conn.Subscribe(b.prefix+">", b.receive); err != nil {
+		return fmt.Errorf("pubsub: nats subscribe %s>: %w", b.prefix, err)
+	}
+	if err := b.Ping(ctx); err != nil {
+		return err
+	}
+	// The client keeps a refused subscription as the last error of the connection
+	// only, and the broker would hear nothing.
+	if err := b.conn.LastError(); errors.Is(err, nats.ErrPermissionViolation) {
 		return fmt.Errorf("pubsub: %w", err)
 	}
 	return nil
@@ -115,7 +113,7 @@ func (b *NATSBroker) receive(message *nats.Msg) {
 	if err != nil {
 		return // not from a broker
 	}
-	received.WithLabelValues(topic).Inc()
+	count(received, topic)
 	b.local.deliver(topic, message.Data)
 }
 
@@ -147,7 +145,7 @@ func (b *NATSBroker) Publish(ctx context.Context, topic string, payload []byte) 
 	if err := b.conn.Publish(subject, payload); err != nil {
 		return fmt.Errorf("pubsub: nats publish %s: %w", topic, err)
 	}
-	published.WithLabelValues(topic).Inc()
+	count(published, topic)
 	return nil
 }
 
@@ -157,15 +155,14 @@ func (b *NATSBroker) Subscribe(ctx context.Context, topic string) (<-chan []byte
 	return b.local.Subscribe(ctx, topic)
 }
 
-// Close unsubscribes and closes every local subscriber channel. The connection
-// stays open. Safe to call more than once.
+// Close sends what was published, closes the connection and every local
+// subscriber channel. Safe to call more than once.
 func (b *NATSBroker) Close() error {
-	var err error
 	b.once.Do(func() {
 		close(b.closed)
 		connected.Set(0)
-		err = b.sub.Unsubscribe()
+		natsx.Close(b.conn)
 		_ = b.local.Close()
 	})
-	return err
+	return nil
 }

@@ -11,6 +11,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 
 	"github.com/nats-io/nats.go"
@@ -104,11 +105,20 @@ func Connect(ctx context.Context, cfg Config) (*nats.Conn, error) {
 		// The URL may hold a password, and a url.Error quotes it.
 		var bad *url.Error
 		if errors.As(err, &bad) {
-			err = fmt.Errorf("bad URL: %w", bad.Err)
+			return nil, fmt.Errorf("natsx: bad URL: %w", bad.Err)
 		}
-		return nil, fmt.Errorf("natsx: connect: %w", err)
+		return nil, fmt.Errorf("natsx: connect to %s: %w", servers(cfg.URL), err)
 	}
 	return nc, nil
+}
+
+// servers is a URL of Config without its users and passwords.
+func servers(urls string) string {
+	list := strings.Split(urls, ",")
+	for i, u := range list {
+		list[i] = u[strings.LastIndex(u, "@")+1:]
+	}
+	return strings.Join(list, ",")
 }
 
 // Ping checks that the server answers, for a readiness probe. It waits 5
