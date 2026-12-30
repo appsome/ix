@@ -302,6 +302,7 @@ func applyPatch(root string, p Patch, vars map[string]any) (bool, error) {
 	for _, imp := range imports {
 		wired = wired && strings.Contains(text, `"`+imp+`"`)
 	}
+	wired = wired || p.Present != "" && strings.Contains(text, p.Present)
 	if newText, added := addImports(text, imports); added {
 		text = newText
 		changed = true

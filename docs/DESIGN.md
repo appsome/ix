@@ -210,7 +210,8 @@ Key ideas:
 - **`patches`** let a block inject into files another block owns, via named
   **anchors** (`// ix:wire-services` comments the base scaffold ships). Anchors
   are stable insertion points — no fragile line numbers. An upgrade re-applies
-  patches idempotently (skip if the insert text is already present).
+  patches idempotently: it skips a file that has the inserted text, the imports of
+  the patch, or the text the patch names as `present`.
 - **`runtime`** declares the versioned module dep, keeping the hybrid split
   explicit and machine-checkable.
 

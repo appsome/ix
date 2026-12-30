@@ -56,6 +56,7 @@ type Patch struct {
 	Anchor  string   `yaml:"anchor"`
 	Insert  string   `yaml:"insert"`
 	Imports []string `yaml:"imports,omitempty"` // Go import paths to add (templated)
+	Present string   `yaml:"present,omitempty"` // a file with this text has the patch, whatever else the user changed
 }
 
 type Hooks struct {

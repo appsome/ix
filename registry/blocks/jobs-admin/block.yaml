@@ -51,6 +51,7 @@ patches:
   # Add a Jobs link to the admin sidebar nav.
   - file: web/src/routes/(admin)/+layout.svelte
     anchor: "<!-- Per-entity links land here as you run `ix add entity --frontend`. -->"
+    present: 'href="/jobs"'
     insert: |
       <a class="rounded px-2 py-1 hover:bg-slate-200" href="/jobs">Jobs</a>
 
