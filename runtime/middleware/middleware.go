@@ -7,6 +7,7 @@
 package middleware
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"net/http"
@@ -57,8 +58,7 @@ func AuthMiddleware(v tokenValidator) func(http.Handler) http.Handler {
 				http.Error(w, "Invalid or expired token", http.StatusUnauthorized)
 				return
 			}
-			ctx := context.WithValue(r.Context(), ClaimsContextKey, claims)
-			next.ServeHTTP(w, r.WithContext(ctx))
+			next.ServeHTTP(w, r.WithContext(WithClaims(r.Context(), claims)))
 		})
 	}
 }
@@ -112,6 +112,15 @@ func RequireAuthz(enforcer authzEnforcer, resource, action string) func(http.Han
 			next.ServeHTTP(w, withDomain(r, domain))
 		})
 	}
+}
+
+// WithClaims returns a context that carries claims as AuthMiddleware attaches
+// them. The audit log of authz names their user, or the one acting for that user.
+func WithClaims(ctx context.Context, claims *auth.Claims) context.Context {
+	if id := cmp.Or(claims.ActorID, claims.UserID); id != 0 {
+		ctx = authz.WithActor(ctx, "user:"+strconv.FormatInt(id, 10)) // as auth.LegacyVerifier does
+	}
+	return context.WithValue(ctx, ClaimsContextKey, claims)
 }
 
 // GetClaims extracts the claims attached by AuthMiddleware.
