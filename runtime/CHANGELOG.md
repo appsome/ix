@@ -5,6 +5,24 @@ differently after an upgrade. Nothing here stops a project from compiling: a
 breaking change bumps the major version. Blocks and the `ix` command have their own
 versions.
 
+## v0.8.0
+
+Sign-in with an OpenID Connect provider. The browser gets a cookie, and no token.
+
+### Added
+
+- `session`: sessions on the server behind a cookie, with `NewManager`. `Protect` puts
+  the session and its `auth.Principal` in the context of a request, and refuses requests
+  that another site made the browser send. `NewPostgresStore` keeps them in the table of
+  `Schema`; `NewMemoryStore` is for tests.
+- `oidc`: `New` makes a handler for `/auth/login`, `/auth/callback`, `/auth/session`,
+  `/auth/logout` and `/auth/logout-all`. The refresh token is stored encrypted, and asks
+  the provider every 15 minutes whether the person may stay. `ConfigFromEnv` reads the
+  settings.
+- `oidc/oidctest`: `New` starts a provider inside a test.
+
+New dependencies: `github.com/coreos/go-oidc/v3` and `golang.org/x/oauth2`.
+
 ## v0.7.0
 
 NATS as a second way to carry messages between processes, and to keep background
