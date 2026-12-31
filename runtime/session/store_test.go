@@ -45,7 +45,7 @@ func TestStore(t *testing.T) {
 				Secret: []byte{0, 1, 255}, CheckAt: at.Add(time.Minute), FailingSince: at.Add(time.Second),
 			}
 		}
-		bare := Session{Subject: "bob", AuthTime: at, ExpiresAt: at, EndsAt: at, CheckAt: at}
+		bare := Session{Subject: "bob", ExpiresAt: at, EndsAt: at, CheckAt: at}
 		same := func(key string, want Session) {
 			t.Helper()
 			got, err := store.Get(ctx, []byte(key))

@@ -10,7 +10,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"maps"
 	"net/http"
 	"net/url"
@@ -44,7 +43,7 @@ type Config struct {
 	Keys [][]byte
 
 	// LoginPage gets the browser when a login fails, with ?error=state (it took too
-	// long, or another one was started), provider or denied. "/login" by default.
+	// long, or ended in another browser), provider or denied. "/login" by default.
 	LoginPage          string
 	PostLoginRedirect  string // "/" by default
 	PostLogoutRedirect string // "/" by default; the provider has to know it too
@@ -98,9 +97,31 @@ type Handler struct {
 // starts while the provider is down.
 type provider struct {
 	*gooidc.Provider
-	oauth      *oauth2.Config // it remembers how the provider wants the secret; do not copy
-	Revocation string         `json:"revocation_endpoint"`
-	EndSession string         `json:"end_session_endpoint"`
+	// inHeader and inBody send the client secret in the header, as RFC 6749 prefers, and
+	// in the body, which some providers want instead.
+	inHeader, inBody *oauth2.Config
+	wantsBody        atomic.Bool
+	Revocation       string `json:"revocation_endpoint"`
+	EndSession       string `json:"end_session_endpoint"`
+}
+
+// token calls the token endpoint. A provider that refuses the secret in the header gets
+// it in the body, from then on. x/oauth2 would try the body after any error, and keep
+// only the second answer: an invalid_grant for a refresh token would get lost, and a
+// refresh token that may be used once would be sent twice.
+func (p *provider) token(call func(*oauth2.Config) (*oauth2.Token, error)) (*oauth2.Token, error) {
+	if p.wantsBody.Load() {
+		return call(p.inBody)
+	}
+	token, err := call(p.inHeader)
+	refused := (*oauth2.RetrieveError)(nil)
+	if p.inHeader != p.inBody && errors.As(err, &refused) &&
+		(refused.ErrorCode == "invalid_client" || refused.Response != nil && refused.Response.StatusCode == http.StatusUnauthorized) {
+		if token, err = call(p.inBody); err == nil {
+			p.wantsBody.Store(true)
+		}
+	}
+	return token, err
 }
 
 // New checks c and returns the handler.
@@ -161,7 +182,7 @@ func New(c Config) (*Handler, error) {
 	h.mux.HandleFunc("GET "+callbackPath, h.callback)
 	h.mux.Handle("GET /auth/session", h.Sessions.Protect(http.HandlerFunc(session.Info)))
 	h.mux.Handle("POST /auth/logout", h.Sessions.Protect(http.HandlerFunc(h.logout)))
-	h.mux.Handle("POST /auth/logout-all", h.Sessions.Protect(session.Require(http.HandlerFunc(h.logoutAll))))
+	h.mux.Handle("POST /auth/logout-all", h.Sessions.Protect(http.HandlerFunc(h.logoutAll)))
 	return h, nil
 }
 
@@ -175,12 +196,17 @@ func (h *Handler) discover(ctx context.Context) (*provider, error) {
 	if err != nil {
 		return nil, err
 	}
-	p := &provider{Provider: found, oauth: &oauth2.Config{
-		ClientID: h.cfg.ClientID, ClientSecret: h.cfg.ClientSecret, Endpoint: found.Endpoint(),
-		RedirectURL: h.cfg.RedirectURL, Scopes: h.cfg.Scopes,
-	}}
+	config := func(style oauth2.AuthStyle) *oauth2.Config {
+		endpoint := found.Endpoint()
+		endpoint.AuthStyle = style
+		return &oauth2.Config{
+			ClientID: h.cfg.ClientID, ClientSecret: h.cfg.ClientSecret, Endpoint: endpoint,
+			RedirectURL: h.cfg.RedirectURL, Scopes: h.cfg.Scopes,
+		}
+	}
+	p := &provider{Provider: found, inHeader: config(oauth2.AuthStyleInHeader), inBody: config(oauth2.AuthStyleInParams)}
 	if h.cfg.ClientSecret == "" {
-		p.oauth.Endpoint.AuthStyle = oauth2.AuthStyleInParams
+		p.inHeader = p.inBody // a public client has no secret, and sends its id in the body
 	}
 	if err := found.Claims(p); err != nil {
 		return nil, err
@@ -189,15 +215,20 @@ func (h *Handler) discover(ctx context.Context) (*provider, error) {
 	return p, nil
 }
 
-// flow is a login that is on its way. The browser keeps it, encrypted.
+// flow is a login that is on its way. The browser keeps it, encrypted, in a cookie named
+// after its state: logins in several tabs at once do not replace each other.
 type flow struct {
-	State, Nonce, Verifier, ReturnTo string
-	Until                            time.Time
+	Nonce, Verifier string
+	ReturnTo        []byte // JSON would make up to 6 bytes of some characters, base64 makes 4 of 3
+	Until           time.Time
 }
 
 const (
-	flowCookie = "login"
+	flowCookie = "login-"
 	flowAge    = 10 * time.Minute
+	// maxFlows limits the cookies of logins that do not come back. Every request carries
+	// them for flowAge, and servers refuse requests with too many.
+	maxFlows = 3
 )
 
 func (h *Handler) login(w http.ResponseWriter, r *http.Request) {
@@ -206,10 +237,10 @@ func (h *Handler) login(w http.ResponseWriter, r *http.Request) {
 		h.fail(w, r, "provider", err)
 		return
 	}
-	query := r.URL.Query()
+	query, state := r.URL.Query(), rand.Text()
 	f := flow{
-		State: rand.Text(), Nonce: rand.Text(), Verifier: oauth2.GenerateVerifier(),
-		ReturnTo: localPath(query.Get("return_to")), Until: h.cfg.Sessions.Now().Add(flowAge),
+		Nonce: rand.Text(), Verifier: oauth2.GenerateVerifier(),
+		ReturnTo: []byte(localPath(query.Get("return_to"))), Until: h.cfg.Sessions.Now().Add(flowAge),
 	}
 	plain, err := json.Marshal(f)
 	if err != nil {
@@ -223,22 +254,25 @@ func (h *Handler) login(w http.ResponseWriter, r *http.Request) {
 	if hint := query.Get("login_hint"); hint != "" {
 		options = append(options, oauth2.SetAuthURLParam("login_hint", hint))
 	}
-	h.Sessions.SetCookie(w, flowCookie, base64.RawURLEncoding.EncodeToString(h.keys.seal(plain, flowCookie)), flowAge)
-	h.redirect(w, r, p.oauth.AuthCodeURL(f.State, options...))
+	prefix := h.Sessions.CookieName(flowCookie)
+	if pending := slices.DeleteFunc(r.Cookies(), func(c *http.Cookie) bool { return !strings.HasPrefix(c.Name, prefix) }); len(pending) >= maxFlows {
+		for _, c := range pending {
+			h.Sessions.SetCookie(w, flowCookie+strings.TrimPrefix(c.Name, prefix), "", 0)
+		}
+	}
+	h.Sessions.SetCookie(w, flowCookie+state, base64.RawURLEncoding.EncodeToString(h.keys.seal(plain, flowCookie+state)), flowAge)
+	h.redirect(w, r, p.inHeader.AuthCodeURL(state, options...))
 }
 
 func (h *Handler) callback(w http.ResponseWriter, r *http.Request) {
 	query := r.URL.Query()
-	f, err := h.flow(r)
-	if err == nil && subtle.ConstantTimeCompare([]byte(f.State), []byte(query.Get("state"))) != 1 {
-		err = errors.New("oidc: the state is that of another login")
-	}
+	state := query.Get("state")
+	f, err := h.flow(r, state)
 	if err != nil {
-		// The cookie stays, it can belong to a login in another tab.
 		h.fail(w, r, "state", err)
 		return
 	}
-	h.Sessions.SetCookie(w, flowCookie, "", 0)
+	h.Sessions.SetCookie(w, flowCookie+state, "", 0)
 	if code := query.Get("error"); code != "" {
 		h.fail(w, r, "provider", fmt.Errorf("oidc: the provider answered %q: %q", code, query.Get("error_description")))
 		return
@@ -262,18 +296,24 @@ func (h *Handler) callback(w http.ResponseWriter, r *http.Request) {
 		h.fail(w, r, "provider", err)
 		return
 	}
-	if f.ReturnTo == "" {
-		f.ReturnTo = h.cfg.PostLoginRedirect
+	to := string(f.ReturnTo)
+	if to == "" {
+		to = h.cfg.PostLoginRedirect
 	}
-	h.redirect(w, r, f.ReturnTo)
+	h.redirect(w, r, to)
 }
 
-func (h *Handler) flow(r *http.Request) (f flow, err error) {
-	sealed, err := base64.RawURLEncoding.DecodeString(h.Sessions.Cookie(r, flowCookie))
+// flow returns the login of state.
+func (h *Handler) flow(r *http.Request, state string) (f flow, err error) {
+	value := h.Sessions.Cookie(r, flowCookie+state)
+	if state == "" || value == "" {
+		return f, errors.New("oidc: no login with this state in this browser")
+	}
+	sealed, err := base64.RawURLEncoding.DecodeString(value)
 	if err != nil {
 		return f, fmt.Errorf("oidc: login cookie: %w", err)
 	}
-	plain, err := h.keys.open(sealed, flowCookie)
+	plain, err := h.keys.open(sealed, flowCookie+state)
 	if err != nil {
 		return f, fmt.Errorf("oidc: login cookie: %w", err)
 	}
@@ -292,7 +332,9 @@ func (h *Handler) exchange(ctx context.Context, f flow, code string) (id Identit
 	if err != nil {
 		return id, "", err
 	}
-	token, err := p.oauth.Exchange(ctx, code, oauth2.VerifierOption(f.Verifier))
+	token, err := p.token(func(c *oauth2.Config) (*oauth2.Token, error) {
+		return c.Exchange(ctx, code, oauth2.VerifierOption(f.Verifier))
+	})
 	if err != nil {
 		return id, "", err
 	}
@@ -351,7 +393,9 @@ func (h *Handler) check(ctx context.Context, s *session.Session) ([]byte, error)
 	if err != nil {
 		return nil, err
 	}
-	token, err := p.oauth.TokenSource(ctx, &oauth2.Token{RefreshToken: string(refresh)}).Token()
+	token, err := p.token(func(c *oauth2.Config) (*oauth2.Token, error) {
+		return c.TokenSource(ctx, &oauth2.Token{RefreshToken: string(refresh)}).Token()
+	})
 	if refused := (*oauth2.RetrieveError)(nil); errors.As(err, &refused) && refused.ErrorCode == "invalid_grant" {
 		return nil, session.ErrEnded
 	}
@@ -366,18 +410,20 @@ func (h *Handler) logout(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *Handler) logoutAll(w http.ResponseWriter, r *http.Request) {
-	s, _ := session.From(r.Context())
+	s, ok := session.From(r.Context())
+	if !ok {
+		// Also a caller with a bearer token: it has no browsers to sign out.
+		writeError(w, http.StatusUnauthorized, "no_session")
+		return
+	}
 	h.signOut(w, r, errors.Join(h.Sessions.EndSubject(r.Context(), s.Subject), h.Sessions.End(w, r)))
 }
 
 // signOut does the rest of a logout after the session has ended here, or not with err.
 func (h *Handler) signOut(w http.ResponseWriter, r *http.Request, err error) {
-	w.Header().Set("Content-Type", "application/json")
-	w.Header().Set("Cache-Control", "no-store")
 	if err != nil {
 		h.cfg.Sessions.OnError(r, err)
-		w.WriteHeader(http.StatusServiceUnavailable)
-		_, _ = io.WriteString(w, `{"status":"Service Unavailable","error":"sessions unavailable"}`)
+		writeError(w, http.StatusServiceUnavailable, "sessions unavailable")
 		return
 	}
 	s, ok := session.From(r.Context())
@@ -385,7 +431,8 @@ func (h *Handler) signOut(w http.ResponseWriter, r *http.Request, err error) {
 		h.cfg.OnLogout(r.Context(), s)
 	}
 
-	ctx, cancel := context.WithTimeout(gooidc.ClientContext(r.Context(), h.client), 5*time.Second)
+	// The page may leave before the answer, and then nobody has the token to revoke.
+	ctx, cancel := context.WithTimeout(gooidc.ClientContext(context.WithoutCancel(r.Context()), h.client), 5*time.Second)
 	defer cancel()
 	redirect := h.cfg.PostLogoutRedirect
 	p, err := h.discover(ctx)
@@ -406,7 +453,20 @@ func (h *Handler) signOut(w http.ResponseWriter, r *http.Request, err error) {
 			redirect = end.String()
 		}
 	}
+	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("Cache-Control", "no-store")
 	_ = json.NewEncoder(w).Encode(map[string]string{"redirect": redirect})
+}
+
+// writeError answers in the shape of package middleware.
+func writeError(w http.ResponseWriter, status int, message string) {
+	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("Cache-Control", "no-store")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(struct {
+		Status string `json:"status"`
+		Error  string `json:"error"`
+	}{http.StatusText(status), message})
 }
 
 // revoke tells the provider to forget the refresh token (RFC 7009).
@@ -418,6 +478,9 @@ func (h *Handler) revoke(ctx context.Context, p *provider, s *session.Session) e
 	// Like the token endpoint, some providers want the secret in the header and some
 	// in the body.
 	for _, inBody := range []bool{false, true} {
+		if !inBody && p.wantsBody.Load() {
+			continue
+		}
 		form := url.Values{"token": {string(refresh)}, "token_type_hint": {"refresh_token"}, "client_id": {h.cfg.ClientID}}
 		if inBody {
 			form.Set("client_secret", h.cfg.ClientSecret)
@@ -462,7 +525,7 @@ func (h *Handler) redirect(w http.ResponseWriter, r *http.Request, to string) {
 
 // localPath returns path when it stays on this site, and "" otherwise.
 func localPath(path string) string {
-	if !strings.HasPrefix(path, "/") || strings.HasPrefix(path, "//") || len(path) > 1500 ||
+	if !strings.HasPrefix(path, "/") || strings.HasPrefix(path, "//") || len(path) > 1000 ||
 		strings.ContainsFunc(path, func(r rune) bool { return r == '\\' || r < ' ' || r == 0x7f }) {
 		return ""
 	}
