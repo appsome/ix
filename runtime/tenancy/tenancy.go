@@ -14,6 +14,8 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+
+	"github.com/appsome/ix/runtime/auth"
 )
 
 // Status is where a tenant is in its life.
@@ -36,8 +38,11 @@ type Tenant struct {
 	OrgID    string // a UUID in lower case
 	ParentID string // "" for a root
 	// Path is the labels of the orgs from the root to this one, joined by dots, as the
-	// platform sent it. See OrgLabel.
-	Path                string
+	// platform sent it with this tenant: it is not rewritten when an org above moves.
+	// See OrgLabel.
+	Path string
+	// Version is that of the document the platform sent last, 0 when it sends none.
+	Version             int64
 	Slug                string
 	OrgKey              string // "" when the product has none
 	Status              Status
@@ -65,10 +70,10 @@ type InvalidError struct{ Field, Reason string }
 func (e *InvalidError) Error() string        { return "tenancy: " + e.Field + " " + e.Reason }
 func (e *InvalidError) Is(target error) bool { return target == ErrInvalid }
 
-// The limits of a tenant document.
+// The limits of a tenant document. A path is as deep as authz.Tree can be.
 const (
 	MaxHostnames  = 20
-	MaxPathLabels = 64
+	MaxPathLabels = 32
 )
 
 var (
@@ -78,14 +83,13 @@ var (
 	hostPattern   = regexp.MustCompile(`^[a-z0-9]([a-z0-9.-]{0,251}[a-z0-9])?$`)
 )
 
-// CanonicalOrgID returns the id of an org in the form in which ids are stored and
-// compared: a UUID in lower case with hyphens.
+// CanonicalOrgID is auth.CanonicalOrgID, with an *InvalidError.
 func CanonicalOrgID(s string) (string, error) {
-	id, err := uuid.Parse(s)
-	if err != nil || len(s) != 36 {
+	id, err := auth.CanonicalOrgID(s)
+	if err != nil {
 		return "", &InvalidError{"org_id", "must be a UUID"}
 	}
-	return id.String(), nil
+	return id, nil
 }
 
 // OrgLabel returns the label of an org in a path: its id as 32 hex digits.
@@ -152,10 +156,12 @@ func ValidateIdentity(slug, orgKey string, hostnames []string) error {
 }
 
 // NormalizeHost returns the host as tenants are found by it: lower case, without a
-// port and without a dot at the end.
+// port and without a dot at the end. What is no host stays as it is, for
+// ValidateIdentity to refuse.
 func NormalizeHost(host string) string {
 	host = strings.TrimSuffix(strings.ToLower(host), ".")
-	if h, _, err := net.SplitHostPort(host); err == nil {
+	// Only digits are a port: the last colon of "https://a.example" is not before one.
+	if h, port, err := net.SplitHostPort(host); err == nil && strings.Trim(port, "0123456789") == "" {
 		host = h
 	}
 	return strings.TrimSuffix(host, ".")

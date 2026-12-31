@@ -101,6 +101,12 @@ type memo struct {
 // middleware that authenticates.
 func Memo(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// A WebSocket outlives a request, and all its operations have the context of
+		// the upgrade: without a memo each of them asks again.
+		if r.Header.Get("Upgrade") != "" {
+			next.ServeHTTP(w, r)
+			return
+		}
 		next.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), memoKey{}, &memo{})))
 	})
 }

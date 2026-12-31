@@ -3,6 +3,7 @@ package tenancy
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"slices"
@@ -11,6 +12,7 @@ import (
 	"testing"
 
 	"github.com/appsome/ix/runtime/auth"
+	"github.com/appsome/ix/runtime/authz"
 )
 
 const (
@@ -53,7 +55,8 @@ func TestValidatePath(t *testing.T) {
 		{rootL + "..", root, "", "path"},                           // an empty label
 		{childL + "." + rootL + "." + childL, child, root, "path"}, // an org twice
 		{"", root, "", "path"},
-		{strings.Repeat(rootL+".", MaxPathLabels) + childL, child, root, "path"}, // too deep (and twice)
+		{deep(MaxPathLabels), child, deepParent(MaxPathLabels), ""},
+		{deep(MaxPathLabels + 1), child, deepParent(MaxPathLabels + 1), "path"}, // too deep
 	} {
 		err := ValidatePath(c.path, c.org, c.parent)
 		var invalid *InvalidError
@@ -63,6 +66,28 @@ func TestValidatePath(t *testing.T) {
 		case c.field != "" && (!errors.As(err, &invalid) || invalid.Field != c.field || !errors.Is(err, ErrInvalid)):
 			t.Errorf("%s of %s under %q: %v, want the field %s", c.path, c.org, c.parent, err, c.field)
 		}
+	}
+}
+
+// deep is a path of n labels that ends with child, and deepParent the org before it.
+func deep(n int) string {
+	labels := make([]string, n)
+	for i := range labels {
+		labels[i] = fmt.Sprintf("%032x", i+1)
+	}
+	labels[n-1] = childL
+	return strings.Join(labels, ".")
+}
+
+func deepParent(n int) string {
+	return fmt.Sprintf("00000000-0000-0000-0000-%012x", n-1)
+}
+
+// The deepest path that a put takes is a tree that authz.Tree takes: Store.Parents of
+// the block goes to Tree.Replace, which keeps the old tree when the new one is too deep.
+func TestAPathIsAsDeepAsTheTreeOfAuthz(t *testing.T) {
+	if MaxPathLabels != authz.MaxTreeDepth {
+		t.Errorf("a path may have %d labels, and a tree %d levels", MaxPathLabels, authz.MaxTreeDepth)
 	}
 }
 
@@ -89,6 +114,7 @@ func TestValidateIdentityAndHost(t *testing.T) {
 		{"acme", "", []string{"Acme.example"}, "hostnames"},
 		{"acme", "", []string{"acme.example:443"}, "hostnames"},
 		{"acme", "", []string{"a b.example"}, "hostnames"},
+		{"acme", "", []string{NormalizeHost("https://a.example")}, "hostnames"},
 	} {
 		err := ValidateIdentity(c.slug, c.key, c.hosts)
 		var invalid *InvalidError
@@ -98,7 +124,9 @@ func TestValidateIdentityAndHost(t *testing.T) {
 	}
 	for in, want := range map[string]string{
 		"Example.COM.:443": "example.com", "example.com.": "example.com", "example.com": "example.com",
-		"[::1]:8080": "::1", "": "",
+		"[::1]:8080": "::1", "": "", "a.example:": "a.example",
+		// No port: these stay whole, and are refused as hostnames.
+		"https://a.example": "https://a.example", "a.example:http": "a.example:http", "a:b:c": "a:b:c",
 	} {
 		if got := NormalizeHost(in); got != want {
 			t.Errorf("NormalizeHost(%q) = %q, want %q", in, got, want)
@@ -220,5 +248,22 @@ func TestMemoAsksOnceForARequest(t *testing.T) {
 	}
 	if calls != 2 {
 		t.Errorf("%d lookups for 2 requests", calls)
+	}
+
+	// A WebSocket has one context for all its operations, for as long as it is open:
+	// each of them asks.
+	socket := httptest.NewRequest("GET", "/", nil)
+	socket.Header.Set("Upgrade", "websocket")
+	calls = 0
+	Memo(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+		ctx := auth.WithPrincipal(r.Context(), &auth.Principal{Subject: "user:ada", OrgID: root, OrgScope: auth.OrgScopeSubtree})
+		for range 3 {
+			if _, err := s.OrgIDs(ctx); err != nil {
+				t.Error(err)
+			}
+		}
+	})).ServeHTTP(httptest.NewRecorder(), socket)
+	if calls != 3 {
+		t.Errorf("%d lookups for 3 operations of a WebSocket", calls)
 	}
 }
