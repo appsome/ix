@@ -46,6 +46,34 @@ UPDATE tenants SET
 WHERE org_id = sqlc.arg('org_id') AND status NOT IN ('purging', 'purged')
 RETURNING *;
 
+-- The status as it stays until the end of the transaction: who changes it waits. NO
+-- KEY, so that a row which refers to the tenant, such as a job, can be inserted.
+-- name: LockTenantStatus :one
+SELECT status FROM tenants WHERE org_id = $1 FOR NO KEY UPDATE;
+
+-- The steps of a purge, which SetTenantStatus does not take. The first: to purging.
+-- name: SetTenantPurging :execrows
+UPDATE tenants SET status = 'purging', updated_at = now()
+WHERE org_id = sqlc.arg('org_id') AND status = 'cancelled';
+
+-- The last step: to purged. What names the tenant goes with its data, so that
+-- another tenant can have it: the hostnames, the org key, the parties, and the slug,
+-- which becomes one that no put can ask for (a slug has 32 characters at most). The
+-- row stays, and with it the answer to a put of an org that was purged. It returns
+-- how many tenants it marked: 0 or 1. The aliases are for sqlc, which finds org_id
+-- ambiguous without them.
+-- name: SetTenantPurged :one
+WITH gone AS (
+    UPDATE tenants t
+    SET status = 'purged', slug = 'purged-' || replace(t.org_id::text, '-', ''),
+        org_key = NULL, parties = '[]', updated_at = now()
+    WHERE t.org_id = sqlc.arg('org_id') AND t.status = ANY(sqlc.arg('was')::text[])
+    RETURNING t.org_id
+), freed AS (
+    DELETE FROM tenant_hostnames h WHERE h.org_id IN (SELECT g.org_id FROM gone g)
+)
+SELECT count(*) FROM gone;
+
 -- name: ListTenantHostnames :many
 SELECT hostname FROM tenant_hostnames WHERE org_id = $1 ORDER BY hostname;
 

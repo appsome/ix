@@ -147,27 +147,36 @@ func (s *Store) Unpublished(ctx context.Context) (int64, time.Duration, error) {
 	return b.Events, time.Duration(b.OldestSeconds * float64(time.Second)), nil
 }
 
-// Published is an event with its number in the order of publishing.
-type Published struct {
-	Seq int64
-	events.Event
-}
-
-// ListPublished returns up to limit published events after the number after, in the
-// orgs (all when none), in the order of publishing: a replay for a service that has
-// missed events, behind an endpoint of the application.
-func (s *Store) ListPublished(ctx context.Context, orgIDs []string, after int64, limit int) ([]Published, error) {
+// ListPublished returns the published events of the replay, in the order of
+// publishing: up to its Limit, after its number After, of its orgs and of its types
+// (all when none). next is the number to ask After next: that of the last event of
+// the page, and when the page is not full that of the event published last, whatever
+// its org and type. A caller that waits for events that are rare would otherwise make
+// every call read the table from the same number to its end. It is the replay for a
+// service that has missed events, and fits the control plane of the tenancy block
+// (controlplane.EventLog).
+func (s *Store) ListPublished(ctx context.Context, replay events.Replay) (page []events.Published, next int64, err error) {
+	// Before the page, so that the page has every event up to this number.
+	last, err := s.q.LastPublishedOutboxSeq(ctx)
+	if err != nil {
+		return nil, 0, fmt.Errorf("outbox: %w", err)
+	}
 	rows, err := s.q.ListPublishedOutboxEvents(ctx, db.ListPublishedOutboxEventsParams{
-		After: after, OrgIds: append([]string{}, orgIDs...), RowLimit: int32(limit),
+		After: replay.After, RowLimit: int32(replay.Limit),
+		OrgIds: append([]string{}, replay.OrgIDs...), Types: append([]string{}, replay.Types...),
 	})
 	if err != nil {
-		return nil, fmt.Errorf("outbox: %w", err)
+		return nil, 0, fmt.Errorf("outbox: %w", err)
 	}
-	out := make([]Published, len(rows))
+	page, next = make([]events.Published, len(rows)), replay.After
 	for i, row := range rows {
-		out[i] = Published{Seq: row.PublishedSeq.Int64, Event: event(row)}
+		page[i] = events.Published{Seq: row.PublishedSeq.Int64, Event: event(row)}
+		next = page[i].Seq
 	}
-	return out, nil
+	if len(rows) < replay.Limit {
+		next = max(next, last)
+	}
+	return page, next, nil
 }
 
 // Purge deletes up to limit events that were published more than olderThan ago, and

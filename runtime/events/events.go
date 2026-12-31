@@ -190,6 +190,26 @@ func ParseURN(s string) (product, orgID, resourceType, id string, err error) {
 // digits, starting with a letter.
 func ValidProduct(s string) bool { return productPattern.MatchString(s) }
 
+// ValidType reports whether s can be the type of an event, without the product:
+// lower-case words of letters, digits and _, joined by dots, such as "invoice.paid".
+func ValidType(s string) bool { return typePattern.MatchString(s) }
+
+// Published is an event with its number in the order of publishing.
+type Published struct {
+	Seq int64
+	Event
+}
+
+// Replay asks for events that were published: up to Limit of them with a number
+// above After, in the order of publishing. OrgIDs and Types (without the product)
+// narrow it down; an empty list is all of them.
+type Replay struct {
+	After  int64
+	Limit  int
+	OrgIDs []string
+	Types  []string
+}
+
 type (
 	actorKey       struct{}
 	traceparentKey struct{}

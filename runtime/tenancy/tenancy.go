@@ -62,6 +62,8 @@ var (
 	ErrGone      = errors.New("tenancy: tenant is being purged or is purged")
 	ErrConflict  = errors.New("tenancy: slug, org_key or hostname in use by another tenant")
 	ErrInvalid   = errors.New("tenancy: invalid tenant document")
+	// ErrNotCancelled refuses the purge of a tenant that was not cancelled first.
+	ErrNotCancelled = errors.New("tenancy: tenant is not cancelled")
 )
 
 // InvalidError is an ErrInvalid that names the field, as the document has it.

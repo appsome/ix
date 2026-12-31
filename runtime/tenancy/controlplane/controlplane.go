@@ -6,6 +6,7 @@ package controlplane
 
 import (
 	"context"
+	"database/sql"
 	_ "embed"
 	"encoding/json"
 	"errors"
@@ -43,6 +44,10 @@ const (
 	codeImmutableField   = "immutable_field"
 	codeConflict         = "conflict"
 	codeNotImplemented   = "not_implemented"
+	codeNotCancelled     = "tenant_not_cancelled"
+	codeTargetNotActive  = "target_not_active"
+	codeResourceNotFound = "resource_not_found"
+	codeUnsupportedType  = "unsupported_resource_type"
 	codeInternal         = "internal_error"
 )
 
@@ -65,6 +70,17 @@ type Tenants interface {
 	// tenant that is asked to be suspended stays cancelled. A tenant that is not
 	// there, is being purged or is purged is tenancy.ErrNotFound.
 	SetStatus(ctx context.Context, orgID string, status tenancy.Status) (tenancy.Tenant, error)
+	// SubtreeIDs lists the org, when it is a tenant, and the tenants below it.
+	SubtreeIDs(ctx context.Context, orgID string) ([]string, error)
+	// Purge runs start for a tenant that is cancelled, and for one that is being
+	// purged or is purged already; with another status it returns
+	// tenancy.ErrNotCancelled, and without a tenant tenancy.ErrNotFound. When start
+	// returns nil, the tenant is being purged from then on, and is purged when start
+	// also returns true. An error of start is returned as it is, and changes
+	// nothing. The status of the tenant does not change while start runs. start gets
+	// the transaction that holds the status: what it writes in it is stored when the
+	// new status is, and not otherwise.
+	Purge(ctx context.Context, orgID string, start func(ctx context.Context, tx *sql.Tx) (done bool, err error)) error
 }
 
 // Manifest is what the service offers to the platform.
@@ -102,6 +118,8 @@ type Options struct {
 	// Manifest is answered as it is; its Product is required.
 	Manifest Manifest
 	Tenants  Tenants
+	// Providers answer what only the service can. Without one, its calls are 501.
+	Providers
 	// Checks are run for GET /health, each for two seconds at most. The key is the
 	// name of the check in the answer, such as "database".
 	Checks map[string]func(context.Context) error
@@ -113,6 +131,9 @@ type Options struct {
 type server struct {
 	Options
 	config *jsonschema.Schema
+	// scope says which orgs the token of a request reaches: its org and, with the org
+	// scope subtree, the tenants below it.
+	scope *tenancy.Scoper
 }
 
 // New returns the handler of the control plane. It serves BasePath and answers every
@@ -135,7 +156,7 @@ func New(o Options) (http.Handler, error) {
 	if err != nil {
 		return nil, err
 	}
-	s := &server{o, config}
+	s := &server{o, config, tenancy.NewScoper(o.Tenants.SubtreeIDs, nil)}
 
 	r := chi.NewRouter()
 	r.Use(
@@ -159,16 +180,16 @@ func New(o Options) (http.Handler, error) {
 		r.Post("/tenants/{orgId}:cancel", s.setStatus(tenancy.StatusCancelled))
 		r.Get("/tenants/{orgId}/entitlements", s.getEntitlements)
 
-		r.Delete("/tenants/{orgId}", notImplemented)
-		r.Get("/tenants/{orgId}/inventory", notImplemented)
-		r.Get("/tenants/{orgId}/usage", notImplemented)
-		r.Post("/tenants/{orgId}:export", notImplemented)
-		r.Post("/tenants/{orgId}:archive", notImplemented)
-		r.Get("/tenants/{orgId}/jobs/{jobId}", notImplemented)
-		r.Get("/events", notImplemented)
+		r.Get("/tenants/{orgId}/inventory", provided(o.Inventory != nil, s.getInventory))
+		r.Get("/tenants/{orgId}/usage", provided(o.Usage != nil, s.getTenantUsage))
+		r.Post("/tenants/{orgId}:export", provided(o.DataJobs != nil, s.exportTenant))
+		r.Post("/tenants/{orgId}:archive", provided(o.DataJobs != nil, s.archiveTenant))
+		r.Get("/tenants/{orgId}/jobs/{jobId}", provided(o.DataJobs != nil, s.getTenantDataJob))
+		r.Delete("/tenants/{orgId}", provided(o.DataJobs != nil, s.purgeTenant))
+		r.Get("/events", provided(o.Events != nil, s.listEvents))
 		// The URN has colons, and a client may send its slash as it is: no pattern
 		// of the router fits "/resources/{urn}:transfer".
-		r.Post("/resources/*", notImplemented)
+		r.Post("/resources/*", provided(o.Transfers != nil, s.transferResource))
 	})
 	return r, nil
 }
@@ -183,8 +204,14 @@ func deadline(next http.Handler) http.Handler {
 	})
 }
 
-func notImplemented(w http.ResponseWriter, _ *http.Request) {
-	writeError(w, http.StatusNotImplemented, codeNotImplemented)
+// provided is the handler of a call that needs a provider, and 501 without it.
+func provided(has bool, h http.HandlerFunc) http.HandlerFunc {
+	if has {
+		return h
+	}
+	return func(w http.ResponseWriter, _ *http.Request) {
+		writeError(w, http.StatusNotImplemented, codeNotImplemented)
+	}
 }
 
 func (s *server) getManifest(w http.ResponseWriter, _ *http.Request) {
