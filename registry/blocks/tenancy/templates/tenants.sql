@@ -26,6 +26,20 @@ SET parent_id = $2, path = $3, parties = $4,
 WHERE org_id = $1
 RETURNING *;
 
+-- One statement decides and writes. A cancelled tenant that is asked to be suspended
+-- stays cancelled; every other status is set as asked. A tenant that is being purged
+-- or is purged is not matched. updated_at moves only when the status does. The right
+-- sides see the row as it was.
+-- name: SetTenantStatus :one
+UPDATE tenants SET
+    status = CASE WHEN status = 'cancelled' AND sqlc.arg('status')::text = 'suspended'
+                  THEN status ELSE sqlc.arg('status')::text END,
+    updated_at = CASE WHEN status = sqlc.arg('status')::text
+                        OR (status = 'cancelled' AND sqlc.arg('status')::text = 'suspended')
+                      THEN updated_at ELSE now() END
+WHERE org_id = sqlc.arg('org_id') AND status NOT IN ('purging', 'purged')
+RETURNING *;
+
 -- name: ListTenantHostnames :many
 SELECT hostname FROM tenant_hostnames WHERE org_id = $1 ORDER BY hostname;
 

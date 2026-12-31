@@ -7,7 +7,7 @@
 name: tenancy
 version: 0.1.0
 category: runtime-glue
-summary: Tenants pushed by a platform, the tree of orgs, and the orgs a request may see.
+summary: Tenants pushed by a platform, the tree of orgs, the orgs a request may see, and the control plane of the platform.
 
 requires:
   - core-schema
@@ -16,7 +16,7 @@ requires:
 runtime:
   module: github.com/appsome/ix/runtime
   version: v0.10.0
-  packages: [tenancy, auth]
+  packages: [tenancy, tenancy/controlplane, auth]
 
 vars:
   - { name: Module, from: module }
@@ -24,6 +24,9 @@ vars:
 files:
   - { src: tenants.sql,      dest: internal/datastore/queries/tenants.sql, raw: true }
   - { src: store.go.tmpl,    dest: internal/tenants/store.go }
+  - { src: controlplane.go.tmpl, dest: internal/tenants/controlplane.go }
+  # Yours: what the service tells the platform about itself.
+  - { src: manifest.go.tmpl, dest: internal/tenants/manifest.go, once: true }
   - { src: tenancy.graphqls, dest: internal/api/schema/tenancy.graphqls, raw: true }
 
 patches:
@@ -67,6 +70,21 @@ patches:
       - "github.com/appsome/ix/runtime/tenancy"
     insert: |
       query = tenancy.Memo(query)
+  # The control plane, on a listener of its own. It is not served until CONTROL_ADDR
+  # is set.
+  - file: cmd/api/main.go
+    anchor: "// ix:wire-services"
+    present: "tenants.StartControlPlane("
+    imports:
+      - "{{.Module}}/internal/tenants"
+    insert: |
+      tenantStore := tenants.New(database)
+      controlPlane, err := tenants.StartControlPlane(shutdownCtx, database, tenantStore)
+      if err != nil {
+      	log.Fatalf("tenants: %v", err)
+      }
+      defer controlPlane.Wait()
+      _ = tenantStore // .Scope() for the repositories of entities made with --tenant
 
 hooks:
   post_add:

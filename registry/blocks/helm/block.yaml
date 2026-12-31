@@ -5,7 +5,7 @@
 # app name; the template bodies are `raw` because they are themselves Helm (Go)
 # templates and must not pass through ix's renderer.
 name: helm
-version: 0.3.0
+version: 0.4.0
 category: infra
 summary: "Helm chart: api Deployment/Service/Ingress/HPA, migrations hook, optional jobs worker."
 
@@ -22,6 +22,7 @@ files:
   - { src: deployment.yaml,    dest: "charts/{{.App}}/templates/deployment.yaml",   raw: true }
   - { src: worker-deployment.yaml, dest: "charts/{{.App}}/templates/worker-deployment.yaml", raw: true }
   - { src: service.yaml,       dest: "charts/{{.App}}/templates/service.yaml",      raw: true }
+  - { src: control-plane.yaml, dest: "charts/{{.App}}/templates/control-plane.yaml", raw: true }
   - { src: ingress.yaml,       dest: "charts/{{.App}}/templates/ingress.yaml",      raw: true }
   - { src: hpa.yaml,           dest: "charts/{{.App}}/templates/hpa.yaml",          raw: true }
   - { src: migrations-job.yaml, dest: "charts/{{.App}}/templates/migrations-job.yaml", raw: true }

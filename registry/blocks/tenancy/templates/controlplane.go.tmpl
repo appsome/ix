@@ -1,0 +1,96 @@
+package tenants
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"fmt"
+	"log"
+	"net"
+	"net/http"
+	"os"
+	"time"
+
+	"github.com/appsome/ix/runtime/auth"
+	"github.com/appsome/ix/runtime/tenancy/controlplane"
+	"github.com/appsome/ix/runtime/util"
+)
+
+// ControlPlane is the running control plane of {{.Module}}: the API that the platform
+// provisions and manages the tenants with (runtime/tenancy/controlplane has its
+// OpenAPI document).
+type ControlPlane struct {
+	// Addr is where it listens; "" when it is not served.
+	Addr string
+	done chan struct{}
+}
+
+// Wait returns when the control plane has stopped, which it does when the context of
+// StartControlPlane ends.
+func (c *ControlPlane) Wait() {
+	if c.done != nil {
+		<-c.done
+	}
+}
+
+// StartControlPlane serves the control plane on a listener of its own, so that it is
+// never reachable where the API for users is. Only a service of the platform with the
+// permission "<product>.tenant.manage" gets an answer.
+//
+//	CONTROL_ADDR     where to listen, such as :9412. Without it the control plane is
+//	                 not served: a port is opened only where somebody asked for it
+//	AUTH_JWKS_URL    where the platform publishes the keys of its tokens. Without it
+//	                 the control plane is not served: it never runs without a check
+//	AUTH_ISSUER      the issuer of those tokens; required with AUTH_JWKS_URL
+//	AUTH_AUDIENCE    the name of this service in those tokens; required with AUTH_JWKS_URL
+//	TENANCY_PRODUCT  the product, such as billing; EVENTS_PRODUCT when not set
+func StartControlPlane(ctx context.Context, database *sql.DB, store *Store) (*ControlPlane, error) {
+	addr, jwks := os.Getenv("CONTROL_ADDR"), os.Getenv("AUTH_JWKS_URL")
+	if addr == "" || jwks == "" {
+		log.Print("tenants: CONTROL_ADDR and AUTH_JWKS_URL are not both set: the control plane is not served")
+		return &ControlPlane{}, nil
+	}
+	verifier, err := auth.NewJWKSVerifier(auth.JWKSVerifierOptions{
+		Issuer: os.Getenv("AUTH_ISSUER"), Audience: os.Getenv("AUTH_AUDIENCE"), JWKSURL: jwks,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("tenants: control plane: set AUTH_ISSUER and AUTH_AUDIENCE: %w", err)
+	}
+	handler, err := controlplane.New(controlplane.Options{
+		Verifier: verifier,
+		Manifest: Manifest(util.GetEnv("TENANCY_PRODUCT", os.Getenv("EVENTS_PRODUCT"))),
+		Tenants:  store,
+		Checks:   map[string]func(context.Context) error{"database": database.PingContext},
+	})
+	if err != nil {
+		// The product (TENANCY_PRODUCT), or the config schema of the manifest.
+		return nil, fmt.Errorf("tenants: control plane: %w", err)
+	}
+	listener, err := net.Listen("tcp", addr)
+	if err != nil {
+		return nil, fmt.Errorf("tenants: control plane: %w", err)
+	}
+	srv := &http.Server{
+		Handler:           handler,
+		ReadHeaderTimeout: 5 * time.Second,
+		ReadTimeout:       30 * time.Second,
+		WriteTimeout:      60 * time.Second, // more than the 30 seconds a request gets
+		IdleTimeout:       2 * time.Minute,
+	}
+	c := &ControlPlane{Addr: listener.Addr().String(), done: make(chan struct{})}
+	go func() {
+		if err := srv.Serve(listener); !errors.Is(err, http.ErrServerClosed) {
+			log.Printf("tenants: control plane: %v", err)
+		}
+	}()
+	go func() {
+		defer close(c.done)
+		<-ctx.Done()
+		// The requests that run get ten seconds to end.
+		end, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		_ = srv.Shutdown(end)
+	}()
+	log.Printf("tenants: control plane listening on %s", c.Addr)
+	return c, nil
+}

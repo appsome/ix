@@ -1,0 +1,1400 @@
+openapi: 3.0.3
+info:
+  title: Control plane of a service
+  description: |
+    The API that a platform uses to provision and manage the tenants of a service. It is
+    served at `/_control/v1` on an internal listener of the service and is no part of
+    the API for its users.
+
+    Every request needs a token that the platform minted for one of its services: the
+    subject starts with `svc:` and the permissions contain `<product>.tenant.manage`,
+    where `<product>` is the `product` of the manifest. Only `GET /events` and
+    `GET /tenants/{orgId}/inventory` look at the org of the token: they reach that org
+    and, with the org scope `subtree`, the orgs below it that are tenants of the
+    service.
+
+    A service answers an operation that it does not offer with 501 and the error
+    `not_implemented`. Every operation can answer 500 with the error `internal_error`
+    when the service failed; such an answer never says why. Every operation can also
+    answer 503, with a `Retry-After` header and an error, while the service cannot
+    load the keys that it checks the tokens with.
+
+    The calls that set the status of a tenant (suspend, resume, cancel) have no
+    version: the platform sends those of one tenant in order, and does not send an
+    older one again after a newer one.
+  version: 1.0.0
+servers:
+  - url: /_control/v1
+security:
+  - bearerAuth: []
+paths:
+  /manifest:
+    get:
+      operationId: getManifest
+      summary: Describe the product
+      description: What the service offers to the platform - resources, permissions, events, meters and the schema of the tenant config.
+      responses:
+        '200':
+          description: The manifest
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Manifest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+  /health:
+    get:
+      operationId: getHealth
+      summary: Check the service
+      responses:
+        '200':
+          description: The service works
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Health'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '503':
+          description: A check failed, or the token could not be checked (an error, and no health)
+          content:
+            application/json:
+              schema:
+                anyOf:
+                  - $ref: '#/components/schemas/Health'
+                  - $ref: '#/components/schemas/Error'
+  /tenants/{orgId}:
+    parameters:
+      - $ref: '#/components/parameters/OrgId'
+    put:
+      operationId: putTenant
+      summary: Create or update a tenant
+      description: |
+        Creates the tenant, or replaces its tree position, hostnames and parties. The
+        slug and the org key of a tenant never change. The entitlements and the config
+        are only replaced by a document whose version is not lower than the stored one;
+        an older document is ignored, without an error. The status of a tenant is not
+        changed. Sending the same document again changes nothing but `updated_at`.
+
+        A tenant document can have a `version`. A document with a lower version than
+        the stored one changes nothing at all, and the answer is the stored state, with
+        the stored `version`: that is how a late retry does not undo a newer document.
+        A platform that sends no version sends the documents of one tenant in order.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/TenantDocument'
+      responses:
+        '200':
+          description: The state of the tenant after the request
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/TenantState'
+        '400':
+          description: |
+            The document is not valid; `field` names what is wrong. The error is
+            `invalid_config` when the config does not fit the `config_schema` of the
+            manifest: `details` then lists every setting that is wrong, and `field` and
+            `message` repeat the first one. Nothing of the document is stored.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '409':
+          description: |
+            `immutable_field` when the slug or the org key differs from the stored one,
+            `conflict` when the slug, the org key or a hostname belongs to another tenant,
+            `tenant_purged` when the tenant is being purged or is purged: such a tenant is
+            not provisioned again. Nothing of the document is stored.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '413':
+          description: '`too_large`: the document is larger than 1 MiB'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '501':
+          $ref: '#/components/responses/NotImplemented'
+    delete:
+      operationId: purgeTenant
+      summary: Ask for the purge of a cancelled tenant
+      description: |
+        Makes a job that deletes the data of the org of the tenant, and answers at once
+        with the job: the data is deleted later, by a job of the service. Read the job
+        (`GET /tenants/{orgId}/jobs/{jobId}`) until its status is `succeeded` or
+        `failed`. **A purge cannot be undone.**
+
+        The order is: cancel the tenant (`POST /tenants/{orgId}:cancel`), write its
+        archive where the service keeps one (`POST /tenants/{orgId}:archive`), then ask
+        for the purge. The row of the tenant stays, with the status `purged`; the tenants
+        below the tenant are not touched. From the moment the purge starts the service
+        answers the tenant like one that does not exist: only this call and
+        `GET /tenants/{orgId}/jobs/{jobId}` still answer.
+      parameters:
+        - name: mode
+          in: query
+          required: true
+          description: Must be `purge`
+          schema:
+            type: string
+            enum:
+              - purge
+      responses:
+        '200':
+          description: The tenant is purged already; the purge job that succeeded
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/TenantDataJob'
+        '202':
+          description: The purge job; the one that is in progress when there is one
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/TenantDataJob'
+        '400':
+          description: The org id is not a UUID, or `mode` is missing or not `purge`; `field` names which
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/TenantNotFound'
+        '409':
+          description: |
+            Nothing is queued and nothing is changed. `tenant_not_cancelled`: the tenant
+            is not cancelled. A service may refuse for reasons of its own, each with an
+            error of its own, such as `archive_required` or `export_in_progress`;
+            `message` says why.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '501':
+          $ref: '#/components/responses/NotImplemented'
+  /tenants/{orgId}:suspend:
+    parameters:
+      - $ref: '#/components/parameters/OrgId'
+    post:
+      operationId: suspendTenant
+      summary: Suspend a tenant
+      description: |
+        Sets the status of the tenant to `suspended`: the tenant cannot create or change
+        anything through the API of the service, and nothing of it is deleted. Suspending
+        a suspended tenant changes nothing. A cancelled tenant is not suspended: it stays
+        `cancelled`, and the answer says so. Only `POST /tenants/{orgId}:resume` takes a
+        cancellation back. A tenant that is being purged or is purged is answered with
+        404 and not changed.
+      responses:
+        '200':
+          description: The state of the tenant after the request
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/TenantState'
+        '400':
+          $ref: '#/components/responses/InvalidOrgId'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/TenantNotFound'
+        '501':
+          $ref: '#/components/responses/NotImplemented'
+  /tenants/{orgId}:resume:
+    parameters:
+      - $ref: '#/components/parameters/OrgId'
+    post:
+      operationId: resumeTenant
+      summary: Resume a tenant
+      description: |
+        Sets the status of the tenant to `active`, whether it was suspended or cancelled.
+        Resuming an active tenant changes nothing. A tenant that is being purged or is
+        purged is answered with 404 and not changed: a purge is not taken back.
+      responses:
+        '200':
+          description: The state of the tenant after the request
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/TenantState'
+        '400':
+          $ref: '#/components/responses/InvalidOrgId'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/TenantNotFound'
+        '501':
+          $ref: '#/components/responses/NotImplemented'
+  /tenants/{orgId}:cancel:
+    parameters:
+      - $ref: '#/components/parameters/OrgId'
+    post:
+      operationId: cancelTenant
+      summary: Cancel a tenant
+      description: |
+        Sets the status of the tenant to `cancelled`, whether it was active or suspended:
+        the tenant has ended its contract. Nothing of the tenant is deleted. Like a
+        suspended tenant it cannot create or change anything through the API of the
+        service. Cancelling a cancelled tenant changes nothing and answers the same.
+        `POST /tenants/{orgId}:resume` makes the tenant active again. A tenant that is
+        being purged or is purged is answered with 404 and not changed.
+      responses:
+        '200':
+          description: The state of the tenant after the request
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/TenantState'
+        '400':
+          $ref: '#/components/responses/InvalidOrgId'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/TenantNotFound'
+        '501':
+          $ref: '#/components/responses/NotImplemented'
+  /tenants/{orgId}/entitlements:
+    parameters:
+      - $ref: '#/components/parameters/OrgId'
+    get:
+      operationId: getTenantEntitlements
+      summary: Read the entitlements of a tenant
+      description: |
+        Returns the entitlement document that the service stores for the tenant, so that
+        the platform can see which version is applied. A tenant that is being purged or is
+        purged is answered with 404.
+      parameters:
+        - name: If-None-Match
+          in: header
+          description: Entity tags of the versions that the caller already has
+          schema:
+            type: array
+            items:
+              type: string
+      responses:
+        '200':
+          description: The stored entitlement document
+          headers:
+            ETag:
+              description: The version of the document, in double quotes
+              schema:
+                type: string
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/EntitlementDocument'
+        '304':
+          description: The caller already has the stored version
+          headers:
+            ETag:
+              description: The version of the document, in double quotes
+              schema:
+                type: string
+        '400':
+          $ref: '#/components/responses/InvalidOrgId'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/TenantNotFound'
+        '501':
+          $ref: '#/components/responses/NotImplemented'
+  /tenants/{orgId}/inventory:
+    parameters:
+      - $ref: '#/components/parameters/OrgId'
+    get:
+      operationId: getInventory
+      summary: List what a tenant owns
+      description: |
+        Returns how many resources of a type the org owns and a page of them, with their
+        ids and URNs, so that the platform can reconcile them with the usage facts. Only
+        the resources whose own org is `orgId` count, never those of the orgs below it.
+        The org must be the org of the token or, with the org scope `subtree`, a tenant
+        below it. A tenant that is being purged or is purged is answered with 404.
+      parameters:
+        - name: type
+          in: query
+          required: true
+          description: The type of the resources, one of the `resources` of the manifest
+          schema:
+            type: string
+        - name: include_inactive
+          in: query
+          description: Also list the resources that are inactive; what that means is up to the type
+          schema:
+            type: boolean
+            default: false
+        - name: limit
+          in: query
+          description: The most resources of the page
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 5000
+            default: 1000
+        - name: cursor
+          in: query
+          description: '`next_cursor` of the previous page; the first page without it'
+          schema:
+            type: string
+      responses:
+        '200':
+          description: The count and a page of the resources
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Inventory'
+        '400':
+          description: |
+            The org id is not a UUID, or a parameter is not valid (`type` missing or not
+            one of the types, `limit`, `cursor`, `include_inactive`); `field` names it
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          description: There is no such tenant, or the org is not one that the token reaches
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '501':
+          $ref: '#/components/responses/NotImplemented'
+  /tenants/{orgId}/usage:
+    parameters:
+      - $ref: '#/components/parameters/OrgId'
+    get:
+      operationId: getTenantUsage
+      summary: Read the usage facts of a tenant
+      description: |
+        Returns what the org used on a UTC day, as the facts that billing counts: one row
+        for each subject of the meter that counts on that day, with its quantity. Only
+        the facts of the org itself are returned, never those of the orgs below it. A
+        tenant that is suspended or cancelled gets its facts like an active one; a tenant
+        that is being purged or is purged is answered with 404.
+
+        The rows are ordered byte by byte by subject key, and the answer for the same
+        facts and the same `as_of` is the same, byte for byte. The rows of a day can
+        still change while `complete` is false. A day that is complete does not change
+        any more, until the service no longer keeps it.
+      parameters:
+        - name: meter
+          in: query
+          required: true
+          description: The meter, the `key` of one of the `meters` of the manifest
+          schema:
+            type: string
+        - name: date
+          in: query
+          required: true
+          description: The UTC day, `YYYY-MM-DD` - today or a day before it that the service still keeps
+          schema:
+            type: string
+            format: date
+      responses:
+        '200':
+          description: The facts of the day
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/UsageReport'
+        '400':
+          description: |
+            The request cannot be answered; `field` names the parameter:
+            - `invalid_field`: the org id is not a UUID, `meter` or `date` is missing, or
+              `date` is not a day
+            - `unknown_meter`: `meter` is not a meter of the manifest
+            - `future_date`: `date` is after today (UTC)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/TenantNotFound'
+        '410':
+          description: '`expired_date`: `date` is before the days that the service keeps'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '501':
+          $ref: '#/components/responses/NotImplemented'
+  /tenants/{orgId}:export:
+    parameters:
+      - $ref: '#/components/parameters/OrgId'
+    post:
+      operationId: exportTenant
+      summary: Ask for an export of the data of a tenant
+      description: |
+        Makes a job that writes the data of the org of the tenant into a file, and
+        answers at once with the job: the file is written later, by a job of the service.
+        Read the job (`GET /tenants/{orgId}/jobs/{jobId}`) until its status is `succeeded`
+        or `failed`; a succeeded job carries a URL from which the file can be downloaded.
+        Only the data of the org itself is in it, never that of the orgs below it, and no
+        secret.
+
+        A tenant of any status can be exported: active, suspended or cancelled. A tenant
+        that is being purged or is purged is answered with 404. An org has one export in
+        progress at most: while one is queued or running, the same request answers with
+        that job. After a job has ended, a request makes a new job.
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/TenantExportRequest'
+      responses:
+        '202':
+          description: The job of the export; the one that is in progress when there is one
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/TenantDataJob'
+        '400':
+          description: The org id is not a UUID or the body cannot be read; `field` names what is wrong
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          description: |
+            The caller is not a platform service with the permission
+            `<product>.tenant.manage`, or it asked for an unmasked export (`field` is
+            `unmasked`) without the permission that the service asks for it
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '404':
+          $ref: '#/components/responses/TenantNotFound'
+        '409':
+          description: '`export_in_progress`: an export of the org with the other choice of `unmasked` is queued or running'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '501':
+          $ref: '#/components/responses/NotImplemented'
+        '503':
+          description: '`export_not_configured`: the service has nowhere to write an export to; no job is made'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+  /tenants/{orgId}:archive:
+    parameters:
+      - $ref: '#/components/parameters/OrgId'
+    post:
+      operationId: archiveTenant
+      summary: Ask for the archive of a cancelled tenant
+      description: |
+        Makes a job that writes what has to be kept of the tenant after its contract has
+        ended into the archive of the service, and answers at once with the job: the
+        archive is written later, by a job of the service. Read the job
+        (`GET /tenants/{orgId}/jobs/{jobId}`) until its status is `succeeded` or `failed`.
+
+        Only a tenant with the status `cancelled` is archived: cancel it first
+        (`POST /tenants/{orgId}:cancel`). A tenant that is being purged or is purged is
+        answered with 404. There is no URL to an archive: who may read it reads it where
+        the service keeps it.
+
+        An org has one archive in progress at most: while one is queued or running, a
+        request that asks the same (the same `retain_until`, or none, and the same
+        `reason`) answers with that job, and a request that asks something else is
+        refused. After a job has ended, a request makes a new job with a new archive
+        beside the earlier ones.
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/TenantArchiveRequest'
+      responses:
+        '202':
+          description: The job of the archive; the one that is in progress when there is one that was asked for the same
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/TenantDataJob'
+        '400':
+          description: The org id is not a UUID, or the body cannot be read or has a field that this request does not have; `field` names what is wrong
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/TenantNotFound'
+        '409':
+          description: |
+            `tenant_not_cancelled`: the tenant is not cancelled; `archive_in_progress`:
+            an archive of the org that was asked for with another `retain_until` or
+            another `reason` is queued or running
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '413':
+          description: The body is too large
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '422':
+          description: |
+            `invalid_field`: `retain_until` is not a date, not in the future or more than
+            30 years from now, or `reason` is too long; `field` names which
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '501':
+          $ref: '#/components/responses/NotImplemented'
+        '503':
+          description: '`archive_not_configured`: the service has no archive to write to; no job is made'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+  /tenants/{orgId}/jobs/{jobId}:
+    parameters:
+      - $ref: '#/components/parameters/OrgId'
+      - name: jobId
+        in: path
+        required: true
+        description: The id of the job, a UUID
+        schema:
+          type: string
+    get:
+      operationId: getTenantDataJob
+      summary: Read a job on the data of a tenant
+      description: |
+        Returns the job as it is now. A succeeded export whose file is still kept carries
+        `download_url` and `download_expires_at`: a URL that works without a token until
+        it expires. The URL is a secret: hand it on to who asked for the export, and do
+        not log or store it.
+
+        The jobs of a tenant that is being purged or is purged are still answered.
+      responses:
+        '200':
+          description: The job
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/TenantDataJob'
+        '400':
+          description: The org id or the job id is not a UUID; `field` names which
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          description: '`tenant_not_found`: there is no such tenant; `job_not_found`: the tenant has no such job'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '501':
+          $ref: '#/components/responses/NotImplemented'
+  /events:
+    get:
+      operationId: listEvents
+      summary: Replay the domain events
+      description: |
+        Returns the domain events that the service published, in the order in which it
+        published them, after a cursor. Each event is the CloudEvent that was published.
+        Only the events of the org of the token are returned and, with the org scope
+        `subtree`, those of the orgs below it that are tenants of the service. A token
+        whose org the service does not serve gets no events. An event that is not
+        published yet is returned once it is.
+      parameters:
+        - name: after
+          in: query
+          description: The cursor, a decimal number - `next_cursor` of the previous page. `0`, the default, starts with the oldest event that the service keeps.
+          schema:
+            type: string
+            default: '0'
+        - name: limit
+          in: query
+          description: The most events of the page
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 1000
+            default: 100
+        - name: type
+          in: query
+          description: Only the events of these types, each with its short (`invoice.paid`) or its full name (`billing.invoice.paid`, as in the manifest). All types when not given.
+          style: form
+          explode: true
+          schema:
+            type: array
+            items:
+              type: string
+      responses:
+        '200':
+          description: The page of events
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/EventPage'
+        '400':
+          description: The cursor, the limit or a type is not valid; `field` names the parameter
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '501':
+          $ref: '#/components/responses/NotImplemented'
+  /resources/{urn}:transfer:
+    parameters:
+      - name: urn
+        in: path
+        required: true
+        description: |
+          The URN of the resource, `urn:<product>:<org_id>:<type>/<id>` with the org that
+          owns the resource now, percent-encoded as one path segment: at least its `/` as
+          `%2F`; its `:` may be encoded as `%3A` too. The service says in its manifest
+          which types of resources it has; which of them can be transferred is up to it.
+        schema:
+          type: string
+    post:
+      operationId: transferResource
+      summary: Transfer a resource to another org
+      description: |
+        Moves the resource, and what belongs to it, to the org `to_org_id` in one
+        transaction. What goes with a resource and what stays with the old org is up to
+        the service and the type.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/TransferRequest'
+      responses:
+        '200':
+          description: The resource belongs to the org `to_org_id` now
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/TransferResult'
+        '400':
+          description: The body or the URN cannot be read; `field` names what is wrong
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          description: |
+            There is no such resource in the org of the URN (also when that org is a
+            tenant that is being purged or is purged), or the action is not `transfer`
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '409':
+          description: |
+            The transfer cannot be made now; `message` says why. `target_not_active`:
+            `to_org_id` is not a tenant, or the tenant is suspended, cancelled, being
+            purged or purged. `entitlement_exceeded`: the resource would take the target
+            beyond a limit. A service may refuse for reasons of its own, each with an
+            error of its own.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '422':
+          description: |
+            The transfer is not possible as asked; `field` names what is wrong:
+            `unsupported_resource_type` (resources of this type cannot be transferred) or
+            `invalid_field` (such as a `to_org_id` that is the org of the resource)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '501':
+          $ref: '#/components/responses/NotImplemented'
+components:
+  parameters:
+    OrgId:
+      name: orgId
+      in: path
+      required: true
+      description: The id of the org of the tenant, a UUID
+      schema:
+        type: string
+  responses:
+    Unauthorized:
+      description: The request has no valid token
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+    Forbidden:
+      description: The caller is not a platform service with the permission `<product>.tenant.manage`
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+    InvalidOrgId:
+      description: The org id is not a UUID
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+    TenantNotFound:
+      description: There is no such tenant
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+    NotImplemented:
+      description: The service does not offer this operation
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+  schemas:
+    TenantDocument:
+      type: object
+      description: What the platform knows about a tenant.
+      required:
+        - path
+        - slug
+      properties:
+        version:
+          type: integer
+          format: int64
+          minimum: 0
+          description: |
+            The version of this document, which rises with every change of the tenant.
+            A document with a lower version than the stored one is ignored. Not set, it
+            is 0.
+        path:
+          type: string
+          description: |
+            The position of the org in the org tree: the labels of its ancestors, from
+            the root, and its own label last, separated by dots. The label of an org is
+            its id in lowercase hex digits without hyphens.
+          pattern: '^[0-9a-f]{32}(\.[0-9a-f]{32})*$'
+        parent_id:
+          type: string
+          format: uuid
+          nullable: true
+          description: The org above this one; not set for a root org. It is the label before the last one in `path`.
+        slug:
+          type: string
+          pattern: '^[a-z0-9-]{3,32}$'
+          description: Cannot be changed once the tenant exists.
+        org_key:
+          type: string
+          pattern: '^[a-z0-9]{4,8}$'
+          description: |
+            A short name of the tenant for the service to build keys from, where it needs
+            one. Cannot be changed once the tenant exists, and a tenant that was made
+            without one does not get one later.
+        hostnames:
+          type: array
+          description: The hosts that the service answers for the tenant - lowercase DNS names without a port. Replaces the stored set; no hostnames when left out.
+          maxItems: 20
+          items:
+            type: string
+            maxLength: 253
+        parties:
+          type: array
+          description: The parties of the tenant, such as its legal entities. Replaces the stored list. The service that uses them says what a party holds.
+          items:
+            $ref: '#/components/schemas/TenantParty'
+        entitlements:
+          $ref: '#/components/schemas/EntitlementDocument'
+        config:
+          $ref: '#/components/schemas/TenantConfigDocument'
+    TenantParty:
+      type: object
+      description: A party of a tenant, kept as the platform sent it.
+      additionalProperties: true
+    EntitlementDocument:
+      type: object
+      description: The entitlements of a tenant, kept as the platform sent them.
+      required:
+        - version
+      additionalProperties: true
+      properties:
+        org_id:
+          type: string
+          format: uuid
+          description: When set, it must be the org of the tenant.
+        version:
+          type: integer
+          format: int64
+          minimum: 0
+        status:
+          type: string
+        features:
+          type: object
+          additionalProperties:
+            type: boolean
+        limits:
+          type: object
+          additionalProperties:
+            $ref: '#/components/schemas/Limit'
+    Limit:
+      type: object
+      properties:
+        value:
+          type: integer
+          format: int64
+        enforcement:
+          type: string
+          enum:
+            - hard
+            - soft
+        scope:
+          type: string
+          enum:
+            - org
+            - subtree
+        pool_org_id:
+          type: string
+          format: uuid
+    TenantConfigDocument:
+      type: object
+      description: |
+        The config of a tenant, kept as the platform sent it. It must be valid against
+        the `config_schema` of the manifest.
+      required:
+        - version
+      additionalProperties: true
+      properties:
+        version:
+          type: integer
+          format: int64
+          minimum: 0
+    TenantState:
+      type: object
+      required:
+        - org_id
+        - status
+        - entitlements_version
+        - config_version
+        - updated_at
+      properties:
+        org_id:
+          type: string
+          format: uuid
+        status:
+          type: string
+          enum:
+            - active
+            - suspended
+            - cancelled
+            - purging
+            - purged
+          description: |
+            `purging` while the data of the tenant is being deleted, `purged` when it is
+            deleted. The calls that answer with this state answer a tenant with one of these
+            two statuses with an error instead.
+        version:
+          type: integer
+          format: int64
+          description: The version of the stored tenant document; 0 when the platform sends none
+        entitlements_version:
+          type: integer
+          format: int64
+          description: The version of the stored entitlement document
+        config_version:
+          type: integer
+          format: int64
+          description: The version of the stored config
+        updated_at:
+          type: string
+          format: date-time
+          description: When the tenant was last written. A put sets it, also one that changed nothing else. A document with a lower version than the stored one does not, and neither does a call for the status that the tenant has
+    Manifest:
+      type: object
+      required:
+        - product
+        - service
+        - version
+        - resources
+        - permissions
+        - events
+        - meters
+        - config_schema
+      properties:
+        product:
+          type: string
+        service:
+          type: string
+        version:
+          type: string
+        resources:
+          type: array
+          items:
+            type: string
+        permissions:
+          type: array
+          description: The permissions that a token can give to a caller of the API of the service
+          items:
+            type: string
+        events:
+          type: array
+          items:
+            type: string
+        meters:
+          type: array
+          description: |
+            The meters whose usage facts `GET /tenants/{orgId}/usage` returns. Each has
+            its `key` (like `billing.active_seats`), the `unit` of the quantity of a fact
+            and the `aggregation` of the facts of a period.
+          items:
+            type: object
+            additionalProperties: true
+        config_schema:
+          type: object
+          description: |
+            The JSON Schema of the tenant config, with a title, a description and, where
+            there is one, the default of every setting. An empty object when the service
+            has no settings.
+          additionalProperties: true
+    Health:
+      type: object
+      required:
+        - status
+        - mode
+        - checks
+      properties:
+        status:
+          $ref: '#/components/schemas/HealthStatus'
+        mode:
+          type: string
+          description: '`multi` when the service keeps the tenants of the platform apart, `single` when it serves one org'
+          enum:
+            - single
+            - multi
+        checks:
+          type: object
+          additionalProperties:
+            $ref: '#/components/schemas/HealthCheck'
+    HealthCheck:
+      type: object
+      required:
+        - status
+        - latency_ms
+      properties:
+        status:
+          $ref: '#/components/schemas/HealthStatus'
+        latency_ms:
+          type: integer
+          format: int64
+        error:
+          type: string
+          description: Why the check failed - `timeout` or `unavailable`
+    HealthStatus:
+      type: string
+      enum:
+        - ok
+        - down
+    EventPage:
+      type: object
+      required:
+        - events
+        - next_cursor
+      properties:
+        events:
+          type: array
+          description: The events after the cursor, in the order in which they were published
+          items:
+            $ref: '#/components/schemas/CloudEvent'
+        next_cursor:
+          type: string
+          description: The cursor of the next page - the cursor after the last event of this page, or the cursor of the request when this page has no events
+    CloudEvent:
+      type: object
+      description: A domain event, the CloudEvents 1.0 JSON envelope that was published
+      required:
+        - specversion
+        - id
+        - source
+        - type
+        - time
+        - datacontenttype
+        - orgid
+        - data
+      properties:
+        specversion:
+          type: string
+          description: '`1.0`'
+        id:
+          type: string
+          description: The id of the event, also the `Nats-Msg-Id` of the published message
+        source:
+          type: string
+          description: '`urn:<product>`'
+        type:
+          type: string
+          description: The full name of the type, like `billing.invoice.paid`
+        subject:
+          type: string
+          description: The URN of the resource, like `urn:billing:<org_id>:invoice/<id>`; left out when the event has none
+        time:
+          type: string
+          format: date-time
+          description: When the change happened, in UTC
+        datacontenttype:
+          type: string
+          description: '`application/json`'
+        orgid:
+          type: string
+          description: The org that owns the resource
+        actor:
+          type: string
+          description: Who caused the change, like `user:<sub>` or `svc:<name>`; left out when nobody is known
+        traceparent:
+          type: string
+          description: The W3C trace context of the change, when there is one
+        data:
+          type: object
+          description: The payload of the type
+          additionalProperties: true
+    Error:
+      type: object
+      required:
+        - status
+      properties:
+        status:
+          type: string
+          description: The text of the HTTP status
+        error:
+          type: string
+          description: What went wrong, as a fixed code
+        field:
+          type: string
+          description: The field of the request that is not valid
+        message:
+          type: string
+          description: Why the field is not valid, or why the request cannot be done
+        details:
+          type: array
+          description: Every setting of a tenant config that is not valid (`invalid_config`)
+          items:
+            $ref: '#/components/schemas/ErrorDetail'
+    TransferRequest:
+      type: object
+      description: Where a resource goes. A service may take more fields for a type of resource.
+      required:
+        - to_org_id
+      additionalProperties: true
+      properties:
+        to_org_id:
+          type: string
+          format: uuid
+          description: The org that gets the resource, a tenant of the service that is active
+        force:
+          type: boolean
+          default: false
+          description: Transfer the resource also when the service would ask to wait, where it allows that
+        reason:
+          type: string
+          maxLength: 255
+          description: Why the resource is transferred, for the events
+    TransferResult:
+      type: object
+      description: What a transfer did. A service may add fields for a type of resource.
+      required:
+        - urn
+        - new_urn
+        - from_org_id
+        - to_org_id
+      additionalProperties: true
+      properties:
+        urn:
+          type: string
+          description: The URN of the resource in its old org
+        new_urn:
+          type: string
+          description: The URN of the resource in its new org
+        from_org_id:
+          type: string
+        to_org_id:
+          type: string
+    Inventory:
+      type: object
+      required:
+        - org_id
+        - type
+        - as_of
+        - count
+        - items
+        - next_cursor
+      properties:
+        org_id:
+          type: string
+          format: uuid
+        type:
+          type: string
+        as_of:
+          type: string
+          format: date-time
+          description: When the service read the inventory
+        count:
+          type: integer
+          description: How many resources of the type the org owns (with the inactive ones when `include_inactive`), not the size of the page
+        items:
+          type: array
+          description: The resources of the page, ordered by id
+          items:
+            $ref: '#/components/schemas/InventoryItem'
+        next_cursor:
+          type: string
+          nullable: true
+          description: The cursor of the next page; null after the last page
+    InventoryItem:
+      type: object
+      required:
+        - id
+        - urn
+        - attrs
+      properties:
+        id:
+          type: string
+        urn:
+          type: string
+          description: '`urn:<product>:<org_id>:<type>/<id>`'
+        attrs:
+          type: object
+          description: A few attributes of the resource; which ones is up to the type
+          additionalProperties:
+            type: string
+    UsageReport:
+      type: object
+      description: The usage facts of an org for one meter and one UTC day.
+      required:
+        - meter
+        - date
+        - complete
+        - as_of
+        - rows
+      properties:
+        meter:
+          type: string
+          description: The meter of the request
+        date:
+          type: string
+          format: date
+          description: The UTC day of the request
+        complete:
+          type: boolean
+          description: Whether the day is final - it has ended (UTC) and the service records nothing of it any more. Always false for today.
+        as_of:
+          type: string
+          format: date-time
+          description: The time of the service just before it read the facts, in UTC
+        rows:
+          type: array
+          description: The facts, one for each subject key, ordered byte by byte by subject key; empty when there are none
+          items:
+            $ref: '#/components/schemas/UsageRow'
+    UsageRow:
+      type: object
+      description: One fact - what a subject of the org used on the day.
+      required:
+        - org_id
+        - subject_key
+        - quantity
+        - attrs
+      properties:
+        org_id:
+          type: string
+          description: The org of the request
+        subject_key:
+          type: string
+          description: What was used - the id of a resource in the inventory, where the meter counts resources
+        quantity:
+          type: integer
+          format: int64
+          description: How much was used, in the unit of the meter
+        attrs:
+          type: object
+          description: What describes the subject; which attributes is up to the meter
+          additionalProperties: true
+    TenantExportRequest:
+      type: object
+      description: What an export is asked to be. The body may be left out.
+      properties:
+        unmasked:
+          type: boolean
+          default: false
+          description: |
+            Whether the values that the service masks in an export are written as they
+            are. Needs the permission that the service asks for it.
+    TenantArchiveRequest:
+      type: object
+      description: What an archive is asked to be. The body may be left out.
+      properties:
+        retain_until:
+          type: string
+          format: date
+          example: '2036-12-31'
+          description: |
+            The last day on which the archive is retained, as `YYYY-MM-DD`: until the
+            end of that day in UTC. It must be in the future and 30 years from now at
+            most. Left out, the archive is retained for the default of the service.
+        reason:
+          type: string
+          maxLength: 500
+          description: |
+            Why the archive is made, in the words of the caller: 500 characters at most.
+            It is kept with the job. Do not put a secret into it.
+    TenantDataJob:
+      type: object
+      description: A job on the data of a tenant.
+      required:
+        - id
+        - org_id
+        - kind
+        - status
+        - requested_by
+        - created_at
+      properties:
+        id:
+          type: string
+          format: uuid
+        org_id:
+          type: string
+          format: uuid
+          description: The org of the tenant
+        kind:
+          type: string
+          enum:
+            - export
+            - archive
+            - purge
+          description: What the job does
+        status:
+          type: string
+          enum:
+            - queued
+            - running
+            - succeeded
+            - failed
+          description: '`queued` until the service starts it, `running` while it works, then `succeeded` or `failed` for good'
+        requested_by:
+          type: string
+          description: The subject of the token that asked for the job
+        created_at:
+          type: string
+          format: date-time
+        started_at:
+          type: string
+          format: date-time
+          description: When the service started the job first
+        completed_at:
+          type: string
+          format: date-time
+          description: When the job succeeded or failed
+        masked:
+          type: boolean
+          description: Export only - whether the values that the service masks are masked in the file
+        counts:
+          type: object
+          additionalProperties:
+            type: integer
+            format: int64
+          description: The number of rows per dataset, when the job has succeeded; of a purge, the rows that were deleted. A purge that failed carries what it deleted until then.
+        sha256:
+          type: string
+          description: The SHA-256 of the file in lowercase hex, when the job has succeeded. Of an archive - that of its manifest.
+        size_bytes:
+          type: integer
+          format: int64
+          description: The size of the file, when the job has succeeded. Of an archive - that of its manifest.
+        retain_until:
+          type: string
+          format: date-time
+          description: Archive only - the moment until which the archive is retained, in UTC
+        reason:
+          type: string
+          description: Archive only - why the archive was asked for, in the words of who asked, when a reason was given
+        manifest_key:
+          type: string
+          description: Succeeded archive only - where the manifest of the archive is, as the service names it. Not a URL.
+        download_url:
+          type: string
+          description: |
+            Succeeded export only, while its file is kept - a URL from which the file can be
+            downloaded without a token until `download_expires_at`. A secret.
+        download_expires_at:
+          type: string
+          format: date-time
+          description: When `download_url` stops working
+        error:
+          type: string
+          description: Why the job failed, in words that hold no secret and no data of the tenant
+    ErrorDetail:
+      type: object
+      required:
+        - field
+        - message
+      properties:
+        field:
+          type: string
+          description: The setting that is not valid, like `config.retention_days`
+        message:
+          type: string
+          description: Why the setting is not valid
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT

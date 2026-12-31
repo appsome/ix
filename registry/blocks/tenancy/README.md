@@ -9,12 +9,14 @@ Status: **available**. `ix add tenancy` vendors:
 
 - the tables `tenants` and `tenant_hostnames` in `schema.sql`, and their queries. Run
   `ix migrate new tenants` and `ix generate` afterwards.
-- `internal/tenants`: `Store` (`Put`, `Get`, `SubtreeIDs`, `InSubtree`, `Parents`) and
-  `Scope`, which answers which orgs a request may see.
+- `internal/tenants`: `Store` (`Put`, `Get`, `SetStatus`, `SubtreeIDs`, `InSubtree`,
+  `Parents`) and `Scope`, which answers which orgs a request may see.
+- the control plane: the API that the platform provisions and manages the tenants
+  with, on a listener of its own (`internal/tenants/controlplane.go`, started from
+  `cmd/api/main.go`), and `internal/tenants/manifest.go`, which is yours.
 - the scalar `UUID` in the GraphQL schema, for the id of an org.
 - `tenancy.Memo` on the GraphQL endpoint, so that a request asks for its orgs once.
 
-The block has no API for the platform yet: call `Store.Put` from your own handler.
 
 ## A tenant
 
@@ -59,7 +61,9 @@ repeated:
   puts that swap hostnames are both a conflict.
 - a document that breaks a rule of its fields: a `*tenancy.InvalidError`, which names
   the field. The character U+0000 in a string of the parties, the entitlements or the
-  config is such a break: the database cannot store it.
+  config is such a break: the database cannot store it. Neither can it store half of
+  a surrogate pair, as is left of an emoji that was cut in two: the field is `body`
+  then.
 
 Puts of one tenant at the same time run one after the other.
 
@@ -78,6 +82,90 @@ below. `Store.SubtreeIDs` and `Store.InSubtree` walk these parents, and
   `authz.Tree.Replace` refuses such a tree and keeps the one before.
 - `InSubtree` takes the target only in the stored form of an id, lower case with
   hyphens: any other form is no tenant.
+
+## The control plane
+
+The platform talks to the service over the control plane: `/_control/v1` on a port
+of its own, `CONTROL_ADDR`, and never on the port of the API for users. Its
+OpenAPI document is in the runtime: `controlplane.Spec()` of
+`runtime/tenancy/controlplane`, where the handlers are too, so a fix of the protocol
+comes with an upgrade of the runtime.
+
+| Call | What it does |
+|---|---|
+| `GET /manifest` | what the service offers: product, resources, permissions, events, meters, the schema of the tenant config. From `internal/tenants/manifest.go` |
+| `GET /health` | `ok`, or 503 with the checks that failed; the block checks the database |
+| `PUT /tenants/{orgId}` | `Store.Put`: the rules above, after the config was checked against its schema |
+| `POST /tenants/{orgId}:suspend`, `:resume`, `:cancel` | `Store.SetStatus` |
+| `GET /tenants/{orgId}/entitlements` | the stored entitlements, with their version as the `ETag` |
+
+The other calls of the document (purge, inventory, usage, export, archive, data jobs,
+events, transfer) answer 501 `not_implemented` for now.
+
+Only a service of the platform gets an answer: a token whose subject starts with
+`svc:` and that has the permission `<product>.tenant.manage`. A user, or a service
+without it, is 403; no token, or a bad one, is 401; while the keys of the platform
+cannot be loaded, every call is 503 with `Retry-After`. Configuration:
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `CONTROL_ADDR` | | where it listens, such as `:9412`. Without it the control plane is not served |
+| `AUTH_JWKS_URL` | | where the platform publishes the keys of its tokens. Without it the control plane is not served, and the service starts as before |
+| `AUTH_ISSUER`, `AUTH_AUDIENCE` | | the issuer of the tokens, and the name of this service in them. Required with `AUTH_JWKS_URL` |
+| `TENANCY_PRODUCT` | `EVENTS_PRODUCT` | the product: 2 to 16 lower-case letters and digits |
+
+The status of a tenant: a new one is `active`. `:suspend` and `:cancel` set
+`suspended` and `cancelled`, `:resume` sets `active` again. A cancelled tenant that
+is suspended stays cancelled: only a resume takes a cancellation back. Asking for
+the status a tenant has changes nothing. A tenant that is being purged, or is purged,
+is 404 for these calls, and 409 `tenant_purged` for a put. Nothing in the service
+looks at the status yet: a suspended tenant can still write.
+
+The status calls have no version, as a tenant document has: the platform sends those
+of one tenant in order, and does not send an older one again after a newer one. A
+`:resume` that arrives late makes a tenant active that was cancelled after it.
+
+A call gets 30 seconds. One that waits longer for the database, behind a lock, ends
+with 500 and has written nothing. The log says why a token was refused, which the
+answer does not, and which service put a tenant or asked for a status.
+
+A burst of calls waits for connections to the database, and does not use them up:
+`cmd/api/main.go` opens 25 at most, or `DB_MAX_OPEN_CONNS` (from `graphql-server`
+0.3.1 on). All replicas together must stay below the `max_connections` of the
+database.
+
+With the `helm` block (0.4.0), `controlPlane.enabled` sets `CONTROL_ADDR`, and gives
+the port a Service of its own, `<name>-control`, and a NetworkPolicy that lets in
+only the pods of `controlPlane.allowFrom`; with an empty list nobody reaches it.
+Every other port of the pods stays as open as it was, which needs Kubernetes 1.25
+and a network plugin that knows `endPort`. Keep the port out of every Ingress.
+
+## The config of a tenant
+
+The settings that the platform keeps for a tenant of this service. Give their JSON
+Schema in `internal/tenants/manifest.go`:
+
+```go
+ConfigSchema: json.RawMessage(`{
+    "type": "object",
+    "additionalProperties": false,
+    "properties": {
+        "retention_days": {"type": "integer", "minimum": 1, "default": 90, "title": "Days an invoice is kept"}
+    }
+}`),
+```
+
+The platform reads the schema from the manifest, and a put with a config that does
+not fit is 400 `invalid_config`: `details` lists every setting that is wrong, `field`
+and `message` repeat the first, and nothing of the document is stored. The schema
+must say `"additionalProperties": false`, because a config has no settings but those
+of its schema, and it does not name `version`, which every config has. Without a
+schema the service has no settings, and a config is its version alone. With a schema
+that breaks these rules the control plane does not start, and `main` stops with the
+error.
+
+The stored config is `Tenant.Config`, as the platform sent it: decode it into a type
+of yours. A config that was stored before the schema changed is not checked again.
 
 ## The orgs a request may see
 

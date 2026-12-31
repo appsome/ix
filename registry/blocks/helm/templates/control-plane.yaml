@@ -1,0 +1,53 @@
+{{- if .Values.controlPlane.enabled }}
+# The control plane of the tenancy block: a Service of its own, so that an Ingress or
+# a LoadBalancer of the api never carries it, and a NetworkPolicy for who may call it.
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "app.fullname" . }}-control
+  labels:
+    {{- include "app.labels" . | nindent 4 }}
+spec:
+  type: ClusterIP
+  ports:
+    - port: {{ .Values.controlPlane.port }}
+      targetPort: control
+      protocol: TCP
+      name: control
+  selector:
+    {{- include "app.selectorLabels" . | nindent 4 }}
+---
+# A policy that selects the pods refuses what it does not name. Only the control port
+# is to be closed, so every other TCP and UDP port is named, for everybody as before:
+# that of the api, and what else the pod serves, such as its metrics. The ranges need
+# Kubernetes 1.25 and a network plugin that knows endPort.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ include "app.fullname" . }}-control
+  labels:
+    {{- include "app.labels" . | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      {{- include "app.selectorLabels" . | nindent 6 }}
+  policyTypes:
+    - Ingress
+  ingress:
+    {{- $control := int .Values.controlPlane.port }}
+    - ports:
+        {{- if gt $control 1 }}
+        - { protocol: TCP, port: 1, endPort: {{ sub $control 1 }} }
+        {{- end }}
+        {{- if lt $control 65535 }}
+        - { protocol: TCP, port: {{ add $control 1 }}, endPort: 65535 }
+        {{- end }}
+        - { protocol: UDP, port: 1, endPort: 65535 }
+    {{- with .Values.controlPlane.allowFrom }}
+    - from:
+        {{- toYaml . | nindent 8 }}
+      ports:
+        - port: control
+          protocol: TCP
+    {{- end }}
+{{- end }}
