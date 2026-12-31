@@ -89,6 +89,12 @@ patches:
       _ = tenantStore // .Scope() for the repositories of entities made with --tenant
 
 hooks:
+  # An upgrade does not write a file that is written once, also when it is missing:
+  # a project from before providers.go would not compile, and not know why.
+  post_upgrade:
+    - >-
+      test -e internal/tenants/providers.go ||
+      echo 'internal/tenants/providers.go is missing, and the project does not compile without it. Run `ix add tenancy` once: it adds the file and changes no other.'
   post_add:
     - "go mod tidy"
     - "echo 'Next: run `ix migrate new tenants` and `ix generate`. Entities that belong to a tenant: `ix add entity --name <name> --tenant` (see the README of the block). In a project made with graphql-server before 0.3.1, run `ix upgrade graphql-server` first: it binds the scalar UUID, and has the anchor of the patch.'"

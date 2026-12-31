@@ -25,6 +25,12 @@ SET published_at = now(),
     published_seq = sqlc.arg('after')::bigint + array_position(sqlc.arg('seqs')::bigint[], seq)
 WHERE seq = ANY(sqlc.arg('seqs')::bigint[]);
 
+-- The number of the event that was published last, or 0. The relay writes it in the
+-- transaction that gives the events their numbers: who reads it sees every event with
+-- a number up to it.
+-- name: LastPublishedOutboxSeq :one
+SELECT coalesce((SELECT published_seq FROM outbox_relay WHERE id = 1), 0)::bigint;
+
 -- name: ListPublishedOutboxEvents :many
 SELECT * FROM outbox_events
 WHERE published_seq > sqlc.arg('after')::bigint

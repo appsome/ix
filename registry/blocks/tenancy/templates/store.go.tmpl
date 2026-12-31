@@ -327,8 +327,8 @@ func (s *Store) SetStatus(ctx context.Context, orgID string, status tenancy.Stat
 // is purged already: start asks for the job that deletes its data. With another
 // status Purge returns tenancy.ErrNotCancelled, and without a tenant
 // tenancy.ErrNotFound. When start returns nil the tenant is being purged from then
-// on, and it is purged when start also returns true. An error of start is returned as
-// it is, and changes nothing.
+// on, and it is purged when start also returns true: see Purged for what is left of a
+// purged tenant. An error of start is returned as it is, and changes nothing.
 //
 // The row of the tenant is locked while start runs, so that nothing resumes a tenant
 // whose purge is being asked for. start gets the transaction that holds the lock and
@@ -362,14 +362,14 @@ func (s *Store) Purge(ctx context.Context, orgID string, start func(ctx context.
 	if err != nil {
 		return err
 	}
-	next := tenancy.StatusPurging
-	if done || was == tenancy.StatusPurged {
-		next = tenancy.StatusPurged
+	switch {
+	case done && was != tenancy.StatusPurged:
+		_, err = q.SetTenantPurged(ctx, db.SetTenantPurgedParams{OrgID: id, Was: []string{status}})
+	case !done && was == tenancy.StatusCancelled:
+		_, err = q.SetTenantPurging(ctx, id)
 	}
-	if next != was {
-		if _, err := q.SetTenantPurgeStatus(ctx, db.SetTenantPurgeStatusParams{OrgID: id, Status: string(next), Was: []string{status}}); err != nil {
-			return fmt.Errorf("tenants: purge of %s: %w", orgID, err)
-		}
+	if err != nil {
+		return fmt.Errorf("tenants: purge of %s: %w", orgID, err)
 	}
 	if err := tx.Commit(); err != nil {
 		return fmt.Errorf("tenants: purge of %s: %w", orgID, err)
@@ -378,15 +378,18 @@ func (s *Store) Purge(ctx context.Context, orgID string, start func(ctx context.
 }
 
 // Purged marks a tenant that is being purged as purged: its data is deleted. The row
-// of the tenant stays. It is tenancy.ErrNotFound when there is no such tenant, and an
-// error when the tenant is not being purged; a tenant that is purged already stays so.
+// of the tenant stays, so that a put of the org is refused. What names the tenant does
+// not: its hostnames, its org key and its parties are deleted, and its slug becomes
+// "purged-" and the id of the org, so that another tenant can have the old one. It is
+// tenancy.ErrNotFound when there is no such tenant, and an error when the tenant is
+// not being purged; a tenant that is purged already stays so.
 func (s *Store) Purged(ctx context.Context, orgID string) error {
 	id, err := uuid.Parse(orgID)
 	if err != nil {
 		return tenancy.ErrNotFound
 	}
-	n, err := s.q.SetTenantPurgeStatus(ctx, db.SetTenantPurgeStatusParams{
-		OrgID: id, Status: string(tenancy.StatusPurged), Was: []string{string(tenancy.StatusPurging), string(tenancy.StatusPurged)},
+	n, err := s.q.SetTenantPurged(ctx, db.SetTenantPurgedParams{
+		OrgID: id, Was: []string{string(tenancy.StatusPurging), string(tenancy.StatusPurged)},
 	})
 	if err != nil {
 		return fmt.Errorf("tenants: purged %s: %w", orgID, err)

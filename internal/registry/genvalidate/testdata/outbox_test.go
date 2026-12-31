@@ -252,7 +252,7 @@ func TestListPublishedAndPurge(t *testing.T) {
 	}
 	list := func(orgs []string, after int64, limit int, types ...string) []events.Published {
 		t.Helper()
-		got, err := s.ListPublished(ctx, events.Replay{After: after, Limit: limit, OrgIDs: orgs, Types: types})
+		got, _, err := s.ListPublished(ctx, events.Replay{After: after, Limit: limit, OrgIDs: orgs, Types: types})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -280,6 +280,23 @@ func TestListPublishedAndPurge(t *testing.T) {
 	}
 	if got := list([]string{"a"}, 0, 10, "thing.lost"); len(got) != 0 {
 		t.Errorf("a type without events: %+v", got)
+	}
+
+	// The number to go on from. It is that of the last event of a page that is full, and
+	// of the event published last when the page is not: who waits for an org without
+	// events does not read the table from the same number at every call.
+	for _, c := range []struct {
+		orgs  []string
+		after int64
+		limit int
+		want  int64
+	}{
+		{nil, 0, 10, 3}, {nil, 0, 3, 3}, {[]string{"a", "b"}, 0, 2, 2}, {[]string{"b"}, 0, 10, 3},
+		{[]string{"c"}, 0, 10, 3}, {[]string{"c"}, 7, 10, 7},
+	} {
+		if _, next, err := s.ListPublished(ctx, events.Replay{After: c.after, Limit: c.limit, OrgIDs: c.orgs}); next != c.want || err != nil {
+			t.Errorf("orgs %v after %d, limit %d: go on from %d (%v), want %d", c.orgs, c.after, c.limit, next, err, c.want)
+		}
 	}
 
 	if _, err := s.db.Exec("UPDATE outbox_events SET published_at = now() - interval '2 hours' WHERE published_seq <= 2"); err != nil {

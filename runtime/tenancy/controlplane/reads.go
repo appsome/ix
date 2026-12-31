@@ -217,13 +217,17 @@ func (s *server) listEvents(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	for _, name := range params["type"] {
-		// The full name of a type starts with the product, the short one does not.
-		name = strings.TrimPrefix(name, s.Manifest.Product+".")
-		if !events.ValidType(name) {
+		// The full name of a type starts with the product, the short one does not. A
+		// name that starts with the product can be the full name of one type and the
+		// short name of another: it asks for both.
+		short, full := strings.CutPrefix(name, s.Manifest.Product+".")
+		if !events.ValidType(short) {
 			writeInvalid(w, "type", "must be the name of a type of event")
 			return
 		}
-		replay.Types = append(replay.Types, name)
+		if replay.Types = append(replay.Types, short); full {
+			replay.Types = append(replay.Types, name)
+		}
 	}
 	page := eventPage{Events: []events.CloudEvent{}, NextCursor: strconv.FormatInt(replay.After, 10)}
 	orgs, err := s.scope.OrgIDs(r.Context())
@@ -238,14 +242,17 @@ func (s *server) listEvents(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	replay.OrgIDs = orgs
-	published, err := s.Events.ListPublished(r.Context(), replay)
+	published, next, err := s.Events.ListPublished(r.Context(), replay)
 	if err != nil {
 		s.refuse(w, "list events", "", err, http.StatusBadRequest)
 		return
 	}
+	// The cursor never goes back, and never stays before an event of the page.
+	next = max(next, replay.After)
 	for _, e := range published {
 		page.Events = append(page.Events, events.Envelope(s.Manifest.Product, e.Event))
-		page.NextCursor = strconv.FormatInt(e.Seq, 10)
+		next = max(next, e.Seq)
 	}
+	page.NextCursor = strconv.FormatInt(next, 10)
 	s.writeJSON(w, http.StatusOK, page)
 }

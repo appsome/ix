@@ -212,8 +212,12 @@ type DataJob struct {
 // EventLog replays the events that the service published. The Store of the outbox
 // block fits.
 type EventLog interface {
-	// ListPublished returns the events of the replay in the order of their numbers.
-	ListPublished(ctx context.Context, replay events.Replay) ([]events.Published, error)
+	// ListPublished returns the events of the replay in the order of their numbers,
+	// and the number to ask After next. That is the number of the last event of the
+	// page, or a higher one when the page is not full and no event of the replay has
+	// a number up to it: a caller that waits for events that are rare then does not
+	// make the log read the same rows at every call. 0 leaves it to the page.
+	ListPublished(ctx context.Context, replay events.Replay) (page []events.Published, next int64, err error)
 }
 
 // Transfers moves a resource to another org.

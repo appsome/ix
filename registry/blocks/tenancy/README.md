@@ -172,6 +172,11 @@ func Providers(database *sql.DB, store *Store) controlplane.Providers {
 }
 ```
 
+`providers.go` is written once and is yours, so `ix upgrade tenancy` does not write
+it. A project that had the block before this file does not compile after the upgrade
+(`undefined: Providers`): run `ix add tenancy` once. It adds the file and changes no
+other.
+
 - **What the control plane checks first.** The tenant is there, and is not being
   purged. A type of the inventory, or of a transferred resource, is one of the
   `Resources` of the manifest, and a meter one of its `Meters`: name them in
@@ -186,7 +191,10 @@ func Providers(database *sql.DB, store *Store) controlplane.Providers {
   its text goes to the log alone.
 - **Events** are the JSON that the relay published, byte for byte. `EVENTS_PRODUCT`
   and `TENANCY_PRODUCT` must be the same product, or the replay names another one
-  than the stream.
+  than the stream. A `type` of the request is the name of a type with the product or
+  without it; a name that starts with the product asks for both readings. An
+  `EventLog` of your own also says where to go on from (see the interface): a page
+  that is not full should move the cursor past what it has skipped.
 - **Events and the inventory look at the org of the token**: they answer for that org
   and, with the org scope `subtree`, for the tenants below it. A token without an org
   gets no events, and 404 for an inventory. The other calls need the permission
@@ -200,10 +208,16 @@ func Providers(database *sql.DB, store *Store) controlplane.Providers {
   the purge needs one connection to the database. What you do on another connection
   is not undone when the purge fails, and must not write to the row of the tenant.
   A tenant that is being purged cannot be put, suspended or resumed, and its users cannot change data; they can
-  still read what is left. When your worker has deleted everything, it calls
-  `tenantStore.Purged(ctx, orgID)`: the tenant is `purged`, and its row stays. `Purge`
-  is asked again when the platform repeats the call: answer with the job that is
-  queued or running, or with the one that succeeded.
+  still read what is left. **Before it deletes anything, the worker reads
+  `tenantStore.Status` and stops when the tenant is not `purging`.** A queue outside
+  the database is not part of the transaction: its job can be there although the
+  purge failed, and the tenant may be active again by then. When your worker has
+  deleted everything, it calls `tenantStore.Purged(ctx, orgID)`: the tenant is
+  `purged`. Its row stays, so that a put of the org is answered with `tenant_purged`.
+  Its hostnames, its org key and its parties are deleted, and its slug becomes
+  `purged-<org id>`: another tenant can have the old ones. `Purge` is asked again when
+  the platform repeats the call: answer with the job that is queued or running, or
+  with the one that succeeded.
 - An export, an archive and a purge get the subject of the caller as `RequestedBy`.
   The control plane logs who asked for them, and who transferred what.
 

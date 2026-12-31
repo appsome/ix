@@ -32,14 +32,8 @@ const (
 // false when the body is too large, is no JSON object, or has a field that doc does
 // not have.
 func body(w http.ResponseWriter, r *http.Request, doc any, open bool) (json.RawMessage, bool) {
-	raw, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxBodyBytes))
-	if err != nil {
-		var tooLarge *http.MaxBytesError
-		if errors.As(err, &tooLarge) {
-			writeError(w, http.StatusRequestEntityTooLarge, codeTooLarge)
-			return nil, false
-		}
-		writeInvalid(w, "body", "cannot be read")
+	raw, ok := readBody(w, r)
+	if !ok {
 		return nil, false
 	}
 	if len(bytes.TrimSpace(raw)) == 0 {
@@ -58,16 +52,21 @@ func body(w http.ResponseWriter, r *http.Request, doc any, open bool) (json.RawM
 		writeInvalid(w, jsonField("", err), jsonReason(err))
 		return nil, false
 	}
-	if dec.More() {
+	// More says no before a "}" or a "]" that is left over: only the end is the end.
+	if _, err := dec.Token(); !errors.Is(err, io.EOF) {
 		writeInvalid(w, "body", "must be one JSON document")
 		return nil, false
 	}
 	return raw, true
 }
 
-// job answers with the job of a provider. The org is that of the request.
+// job answers with the job of a provider. The org is that of the request, and the
+// times are in UTC.
 func (s *server) job(w http.ResponseWriter, status int, orgID string, job DataJob) {
 	job.OrgID = orgID
+	for _, t := range []*time.Time{&job.CreatedAt, &job.StartedAt, &job.CompletedAt, &job.RetainUntil, &job.DownloadExpiresAt} {
+		*t = t.UTC()
+	}
 	s.writeJSON(w, status, job)
 }
 
@@ -178,18 +177,20 @@ func (s *server) purgeTenant(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var job DataJob
+	var refused error // of the provider: it may wrap an error that means something else from the store
 	err := s.Tenants.Purge(r.Context(), id, func(ctx context.Context, tx *sql.Tx) (bool, error) {
-		var err error
-		job, err = s.DataJobs.Purge(ctx, tx, id, subject(r))
-		return job.Status == JobSucceeded, err
+		job, refused = s.DataJobs.Purge(ctx, tx, id, subject(r))
+		return job.Status == JobSucceeded, refused
 	})
 	switch {
+	case refused != nil:
+		s.refuse(w, "purge", id, refused, http.StatusConflict)
 	case errors.Is(err, tenancy.ErrNotFound):
 		writeError(w, http.StatusNotFound, codeTenantNotFound)
 	case errors.Is(err, tenancy.ErrNotCancelled):
 		writeProblem(w, http.StatusConflict, codeNotCancelled, "", "only a cancelled tenant is purged")
 	case err != nil:
-		s.refuse(w, "purge", id, err, http.StatusConflict)
+		s.storeError(w, "purge", id, err)
 	case job.Status == JobSucceeded:
 		s.Logger.Info("control plane: the tenant is purged", "org", id, "by", subject(r), "job", job.ID)
 		s.job(w, http.StatusOK, id, job)
@@ -215,6 +216,8 @@ func (s *server) transferResource(w http.ResponseWriter, r *http.Request) {
 		writeInvalid(w, "urn", "must be urn:"+s.Manifest.Product+":<org_id>:<type>/<id>")
 		return
 	}
+	// With the id of the org as it is stored, whatever case the caller wrote it in.
+	urn = events.URN(product, from, kind, id)
 	var doc struct {
 		ToOrgID string `json:"to_org_id"`
 		Force   bool   `json:"force"`

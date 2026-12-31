@@ -457,8 +457,9 @@ func TestThePlatformPurgesATenant(t *testing.T) {
 	const job = "0193b2c4-1f2e-7c3d-8a4b-0000000000aa"
 	work := &jobs{job: controlplane.DataJob{ID: job, Kind: controlplane.JobPurge, Status: controlplane.JobQueued, RequestedBy: "svc:console", CreatedAt: time.Now()}}
 	p := newPlatformWith(t, s, Manifest("widgets"), controlplane.Providers{DataJobs: work})
-	p.want("PUT", "/tenants/"+a, body("org-a", "", a), 200, "", "")
-	p.want("PUT", "/tenants/"+b, body("org-b", "", a, b), 200, "", "")
+	named := `, "org_key": "acme", "hostnames": ["shop.acme.example"], "parties": [{"name": "Acme"}]`
+	p.want("PUT", "/tenants/"+a, body("org-a", named, a), 200, "", "")
+	p.want("PUT", "/tenants/"+b, body("org-b", `, "hostnames": ["b.acme.example"]`, a, b), 200, "", "")
 	purge := "/tenants/" + a + "?mode=purge"
 	status := func(org string) tenancy.Status { t.Helper(); return get(t, s, org).Status }
 	queued := func() (n int) {
@@ -532,16 +533,26 @@ func TestThePlatformPurgesATenant(t *testing.T) {
 			t.Fatalf("Purged: %v, and the tenant is %s", err, status(a))
 		}
 	}
+	// What named the tenant went with its data, and another tenant can have it. The row
+	// stays, with a slug that no put can ask for.
+	if got := get(t, s, a); got.Slug != "purged-"+strings.ReplaceAll(a, "-", "") || got.OrgKey != "" || string(got.Parties) != "[]" || len(got.Hostnames) != 0 {
+		t.Fatalf("what is left of a purged tenant: slug %q, org key %q, parties %s, hostnames %v", got.Slug, got.OrgKey, got.Parties, got.Hostnames)
+	}
+	if _, err := s.GetByHostname(ctx, "shop.acme.example"); !errors.Is(err, tenancy.ErrNotFound) {
+		t.Fatalf("the hostname of a purged tenant finds: %v", err)
+	}
+	p.want("PUT", "/tenants/"+c, body("org-a", named, c), 200, "status", "active")
 	// The platform asks again before the job says that it is done: the tenant stays
 	// purged.
 	if p.want("DELETE", purge, "", 202, "id", job); status(a) != tenancy.StatusPurged {
 		t.Fatalf("a purged tenant whose job is %s is %s", work.job.Status, status(a))
 	}
 	work.job.Status = controlplane.JobSucceeded
+	purgedAt := get(t, s, a).UpdatedAt
 	p.want("DELETE", purge, "", 200, "status", "succeeded")
 	p.want("GET", "/tenants/"+a+"/jobs/"+job, "", 200, "status", "succeeded")
-	if status(a) != tenancy.StatusPurged {
-		t.Fatalf("a purged tenant that was asked to be purged is %s", status(a))
+	if got := get(t, s, a); got.Status != tenancy.StatusPurged || !got.UpdatedAt.Equal(purgedAt) {
+		t.Fatalf("a purged tenant that was asked to be purged is %s, changed at %s and not at %s", got.Status, got.UpdatedAt, purgedAt)
 	}
 	// Purged is for a tenant that is being purged, and for no other.
 	if err := s.Purged(ctx, b); err == nil || errors.Is(err, tenancy.ErrNotFound) || status(b) != tenancy.StatusActive {
@@ -560,6 +571,15 @@ func TestThePlatformPurgesATenant(t *testing.T) {
 	p.want("POST", "/tenants/"+b+":cancel", "", 200, "", "")
 	if p.want("DELETE", "/tenants/"+b+"?mode=purge", "", 200, "status", "succeeded"); status(b) != tenancy.StatusPurged {
 		t.Fatalf("after a purge that was done at once the tenant is %s", status(b))
+	}
+	// Its names are free as well.
+	p.want("PUT", "/tenants/"+x, body("org-b", `, "hostnames": ["b.acme.example"]`, x), 200, "status", "active")
+	// A tenant that is being purged still has its names: its data is not deleted yet.
+	work.job.Status = controlplane.JobQueued
+	p.want("POST", "/tenants/"+c+":cancel", "", 200, "", "")
+	p.want("DELETE", "/tenants/"+c+"?mode=purge", "", 202, "", "")
+	if got := get(t, s, c); got.Status != tenancy.StatusPurging || got.Slug != "org-a" || got.OrgKey != "acme" || len(got.Hostnames) != 1 {
+		t.Fatalf("a tenant that is being purged: %s, slug %q, org key %q, hostnames %v", got.Status, got.Slug, got.OrgKey, got.Hostnames)
 	}
 }
 

@@ -1071,7 +1071,7 @@ components:
             $ref: '#/components/schemas/CloudEvent'
         next_cursor:
           type: string
-          description: The cursor of the next page - the cursor after the last event of this page, or the cursor of the request when this page has no events
+          description: The cursor of the next page. It is the cursor after the last event of this page, or a later one when the page is not full - the service may skip events that the request did not ask for. It is never before the cursor of the request.
     CloudEvent:
       type: object
       description: A domain event, the CloudEvents 1.0 JSON envelope that was published

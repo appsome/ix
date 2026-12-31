@@ -53,6 +53,22 @@ func orgID(w http.ResponseWriter, r *http.Request) (string, bool) {
 	return id, true
 }
 
+// readBody reads the body of a request. It answers the request and returns false
+// when the body is too large or cannot be read.
+func readBody(w http.ResponseWriter, r *http.Request) ([]byte, bool) {
+	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxBodyBytes))
+	if err != nil {
+		var tooLarge *http.MaxBytesError
+		if errors.As(err, &tooLarge) {
+			writeError(w, http.StatusRequestEntityTooLarge, codeTooLarge)
+			return nil, false
+		}
+		writeInvalid(w, "body", "cannot be read")
+		return nil, false
+	}
+	return body, true
+}
+
 // putTenant creates the tenant or updates it. Nothing reaches the store before the
 // whole document was checked.
 func (s *server) putTenant(w http.ResponseWriter, r *http.Request) {
@@ -60,14 +76,8 @@ func (s *server) putTenant(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxBodyBytes))
-	if err != nil {
-		var tooLarge *http.MaxBytesError
-		if errors.As(err, &tooLarge) {
-			writeError(w, http.StatusRequestEntityTooLarge, codeTooLarge)
-			return
-		}
-		writeInvalid(w, "body", "cannot be read")
+	body, ok := readBody(w, r)
+	if !ok {
 		return
 	}
 	var doc tenantDocument
@@ -230,17 +240,8 @@ func (s *server) setStatus(status tenancy.Status) http.HandlerFunc {
 // getEntitlements returns the entitlement document that is stored, so that the
 // platform can compare it with what it sent.
 func (s *server) getEntitlements(w http.ResponseWriter, r *http.Request) {
-	id, ok := orgID(w, r)
+	t, ok := s.tenant(w, r)
 	if !ok {
-		return
-	}
-	t, err := s.Tenants.Get(r.Context(), id)
-	switch {
-	case errors.Is(err, tenancy.ErrNotFound), err == nil && t.Status.Gone():
-		writeError(w, http.StatusNotFound, codeTenantNotFound)
-		return
-	case err != nil:
-		s.storeError(w, "get tenant", id, err)
 		return
 	}
 	etag := `"` + strconv.FormatInt(t.EntitlementsVersion, 10) + `"`

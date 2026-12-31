@@ -39,6 +39,7 @@ type service struct {
 	asked          string // the org of the last call
 	replay         events.Replay
 	published      []events.Published
+	next           int64 // where the log says to go on from
 	transfer       Transfer
 	result         TransferResult
 }
@@ -79,10 +80,10 @@ func (f *service) Job(_ context.Context, orgID, id string) (DataJob, error) {
 	return f.job, f.err
 }
 
-func (f *service) ListPublished(_ context.Context, replay events.Replay) ([]events.Published, error) {
+func (f *service) ListPublished(_ context.Context, replay events.Replay) ([]events.Published, int64, error) {
 	f.calls++
 	f.replay = replay
-	return f.published, f.err
+	return f.published, f.next, f.err
 }
 
 func (f *service) Transfer(_ context.Context, t Transfer) (TransferResult, error) {
@@ -249,7 +250,9 @@ func TestExportArchiveAndJob(t *testing.T) {
 	p.refused(f, "POST", export, `{"unmasked": "yes"}`, 400, "invalid_field", "unmasked")
 	p.refused(f, "POST", export, `{"masked": false}`, 400, "invalid_field", "body")
 	p.refused(f, "POST", export, `[`, 400, "invalid_field", "body")
-	p.refused(f, "POST", export, `{} {}`, 400, "invalid_field", "body")
+	for _, more := range []string{`{} {}`, `{}}`, `{"unmasked": true}]`, `{} x`} {
+		p.refused(f, "POST", export, more, 400, "invalid_field", "body")
+	}
 	p.refused(f, "POST", export, `{"unmasked": true, "pad": "`+strings.Repeat("x", maxBodyBytes)+`"}`, 413, "too_large", "")
 	f.err = &Refusal{Status: 403, Code: "unmasked_forbidden", Field: "unmasked", Message: "needs billing.export.unmasked"}
 	if doc := p.expect("POST", export, `{"unmasked": true}`, 403, "unmasked_forbidden", "unmasked"); doc["message"] != "needs billing.export.unmasked" {
@@ -274,7 +277,12 @@ func TestExportArchiveAndJob(t *testing.T) {
 		f.archive.Reason != reason || f.archive.RequestedBy != "svc:console" {
 		t.Fatalf("the archive: %v, asked as %+v", doc, f.archive)
 	}
-	p.expect("POST", archive, `{}`, 202, "", "")
+	// The times of a job are answered in UTC, in whatever zone the provider has them.
+	f.job.CreatedAt = time.Date(2030, 1, 1, 2, 0, 0, 0, time.FixedZone("", 7200))
+	f.job.RetainUntil = f.job.CreatedAt.AddDate(1, 0, 0)
+	if doc := p.expect("POST", archive, `{}`, 202, "", ""); doc["created_at"] != "2030-01-01T00:00:00Z" || doc["retain_until"] != "2031-01-01T00:00:00Z" || doc["completed_at"] != nil {
+		t.Errorf("the times of the job: %v", doc)
+	}
 	if !f.archive.RetainUntil.IsZero() || f.archive.Reason != "" {
 		t.Errorf("an archive without wishes was asked as %+v", f.archive)
 	}
@@ -325,9 +333,13 @@ func TestPurge(t *testing.T) {
 	if doc := p.expect("DELETE", path+"?mode=purge", "", 409, "archive_required", ""); doc["message"] != "archive the tenant first" || p.tenants.tenant.Status != tenancy.StatusCancelled {
 		t.Fatalf("a purge that was refused: %v, the tenant is %s", doc, p.tenants.tenant.Status)
 	}
-	f.err = errors.New("the queue is down")
-	if p.expect("DELETE", path+"?mode=purge", "", 500, "internal_error", ""); p.tenants.tenant.Status != tenancy.StatusCancelled {
-		t.Fatalf("after a purge that failed the tenant is %s", p.tenants.tenant.Status)
+	// An error of the provider is its own, also one that would mean something else
+	// from the store: the tenant is there, and is cancelled.
+	for _, err := range []error{errors.New("the queue is down"), fmt.Errorf("the parent: %w", tenancy.ErrNotFound), fmt.Errorf("the archive: %w", tenancy.ErrNotCancelled)} {
+		f.err = err
+		if p.expect("DELETE", path+"?mode=purge", "", 500, "internal_error", ""); p.tenants.tenant.Status != tenancy.StatusCancelled {
+			t.Fatalf("after a purge that failed with %q the tenant is %s", err, p.tenants.tenant.Status)
+		}
 	}
 	f.err = nil
 
@@ -374,7 +386,9 @@ func TestEvents(t *testing.T) {
 			t.Errorf("event %d is %s, and was published as %s", i, page.Events[i], want)
 		}
 	}
-	want := events.Replay{After: 5, Limit: 100, OrgIDs: []string{org, parent}, Types: []string{"invoice.paid", "seat.added"}}
+	// "billing.invoice.paid" is the full name of "invoice.paid", and can be the short
+	// name of a type whose first word is the product: both are asked for.
+	want := events.Replay{After: 5, Limit: 100, OrgIDs: []string{org, parent}, Types: []string{"invoice.paid", "billing.invoice.paid", "seat.added"}}
 	if f.replay.After != want.After || f.replay.Limit != want.Limit || !slices.Equal(f.replay.OrgIDs, want.OrgIDs) || !slices.Equal(f.replay.Types, want.Types) {
 		t.Errorf("the replay was asked as %+v, want %+v", f.replay, want)
 	}
@@ -387,6 +401,20 @@ func TestEvents(t *testing.T) {
 	if doc := p.expect("GET", "/events", "", 200, "", ""); doc["next_cursor"] != "0" || f.replay.After != 0 {
 		t.Fatalf("the first page: %v, asked as %+v", doc, f.replay)
 	}
+	// The log may go on from further than its page: it has skipped what was not asked
+	// for. The cursor is never before that of the request, or before an event of the page.
+	f.next = 40
+	if doc := p.expect("GET", "/events?after=9", "", 200, "", ""); doc["next_cursor"] != "40" {
+		t.Errorf("a page without events, and a log that is at 40: %v", doc)
+	}
+	if doc := p.expect("GET", "/events?after=50", "", 200, "", ""); doc["next_cursor"] != "50" {
+		t.Errorf("a log that is behind the cursor of the request: %v", doc)
+	}
+	f.published = []events.Published{{Seq: 60, Event: events.Event{ID: "e60", Type: "seat.added", OrgID: org, Time: at, Data: json.RawMessage(`{}`)}}}
+	if doc := p.expect("GET", "/events?after=50", "", 200, "", ""); doc["next_cursor"] != "60" {
+		t.Errorf("a log that is behind its own page: %v", doc)
+	}
+	f.next, f.published = 0, nil
 	for _, tc := range [][2]string{
 		{"?after=-1", "after"}, {"?after=x", "after"}, {"?after=1.5", "after"}, {"?after=", "after"}, {"?after=9223372036854775808", "after"},
 		{"?limit=0", "limit"}, {"?limit=1001", "limit"},
@@ -433,6 +461,10 @@ func TestTransfer(t *testing.T) {
 	if !strings.Contains(p.log.String(), "control plane: transferred") {
 		t.Errorf("the log does not have the transfer: %s", p.log)
 	}
+	// The provider and the answer have the URN with the id of the org as it is stored.
+	if doc := p.expect("POST", "/resources/urn:billing:"+strings.ToUpper(org)+":invoice%2F7:transfer", to, 200, "", ""); doc["urn"] != urn || f.transfer.URN != urn || f.transfer.FromOrgID != org {
+		t.Fatalf("a URN in upper case: %v, asked as %+v", doc, f.transfer)
+	}
 	// The slash of the URN as it is, its colons encoded, and a resource with a new id.
 	f.result = TransferResult{NewID: "9"}
 	for _, path := range []string{"/resources/" + urn + ":transfer", "/resources/urn%3Abilling%3A" + org + "%3Ainvoice%2F7:transfer"} {
@@ -458,6 +490,7 @@ func TestTransfer(t *testing.T) {
 		{path, `{"to_org_id": 5}`, 400, "invalid_field", "to_org_id"},
 		{path, `{"to_org_id": "` + other + `", "reason": "` + strings.Repeat("x", 256) + `"}`, 400, "invalid_field", "reason"},
 		{path, `{"to_org_id": "` + other + `"`, 400, "invalid_field", "body"},
+		{path, to + `}`, 400, "invalid_field", "body"},
 		{path, `{"to_org_id": "` + org + `"}`, 422, "invalid_field", "to_org_id"},
 		{"/resources/urn:billing:" + org + ":seat%2F7:transfer", to, 422, "unsupported_resource_type", "urn"},
 		{path, `{"to_org_id": "` + idle + `"}`, 409, "target_not_active", "to_org_id"},

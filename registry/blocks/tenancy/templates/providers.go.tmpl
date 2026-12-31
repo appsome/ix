@@ -18,6 +18,8 @@ func Providers(database *sql.DB, store *Store) controlplane.Providers {
 		// Inventory: ..., // controlplane.Inventory: the resources of a tenant
 		// Usage:     ..., // controlplane.Usage: the facts that billing counts
 		// DataJobs:  ..., // controlplane.DataJobs: export, archive and purge
+		//                 // (the worker of a purge deletes only while store.Status
+		//                 // says "purging", and calls store.Purged when it is done)
 		// Transfers: ..., // controlplane.Transfers: a resource moves to another org
 	}
 }
