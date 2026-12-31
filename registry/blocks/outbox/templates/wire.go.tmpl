@@ -1,0 +1,171 @@
+package outbox
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"fmt"
+	"log"
+	"os"
+	"sync"
+	"time"
+
+	"github.com/nats-io/nats.go"
+	"github.com/nats-io/nats.go/jetstream"
+
+	"github.com/appsome/ix/runtime/events"
+	"github.com/appsome/ix/runtime/natsx"
+	"github.com/appsome/ix/runtime/util"
+)
+
+// Events is the running outbox of {{.Module}}: Store records the events, and a relay
+// publishes them while the process runs.
+type Events struct {
+	Store *Store
+
+	nc     *nats.Conn
+	js     jetstream.JetStream
+	ctx    context.Context
+	cancel context.CancelFunc
+	wg     sync.WaitGroup
+}
+
+// Start reads the environment and starts the relay. Every process that calls it
+// relays, one round at a time, so it is safe in every replica.
+//
+//	NATS_URL              the NATS to publish to; without it events are only recorded
+//	EVENTS_PRODUCT        first token of the subjects, such as billing; required with NATS_URL
+//	EVENTS_STREAM         name of the stream; default is the product in capitals + _EVENTS
+//	EVENTS_MAX_AGE        how long the stream keeps an event; default 168h, never 0
+//	EVENTS_REPLICAS       copies of the stream on a cluster; default 1
+//	EVENTS_MANAGE_STREAM  false when the stream is made elsewhere: then it is only checked
+//	OUTBOX_RETENTION      how long a published event stays in the table; default 720h, 0 is always
+//	INBOX_RETENTION       how long the note of a handled event stays; default 720h, 0 is always
+//
+// natsx.ConfigFromEnv documents the other NATS_ variables.
+func Start(ctx context.Context, database *sql.DB) (*Events, error) {
+	e := &Events{Store: New(database)}
+	cfg := natsx.ConfigFromEnv()
+	if cfg.URL == "" {
+		log.Print("outbox: NATS_URL is not set: events are recorded, and published when a process has it")
+		return e, nil
+	}
+	product := os.Getenv("EVENTS_PRODUCT")
+	if !events.ValidProduct(product) {
+		return nil, fmt.Errorf("outbox: EVENTS_PRODUCT is %q: set the first token of the subjects, 2 to 16 lower-case letters and digits, such as billing", product)
+	}
+	maxAge, err1 := envDuration("EVENTS_MAX_AGE", 7*24*time.Hour)
+	if err1 == nil && maxAge == 0 {
+		err1 = errors.New("outbox: EVENTS_MAX_AGE is 0: a stream that keeps every event is not offered, set an age such as 168h")
+	}
+	keep, err2 := envDuration("OUTBOX_RETENTION", 30*24*time.Hour)
+	keepInbox, err3 := envDuration("INBOX_RETENTION", 30*24*time.Hour)
+	if err := errors.Join(err1, err2, err3); err != nil {
+		return nil, err
+	}
+
+	nc, err := natsx.Connect(ctx, cfg)
+	if err != nil {
+		return nil, fmt.Errorf("outbox: %w", err)
+	}
+	js, err := jetstream.New(nc)
+	if err == nil {
+		stream := events.StreamConfig{
+			Product: product, Name: os.Getenv("EVENTS_STREAM"), MaxAge: maxAge,
+			Replicas: int(util.GetEnvInt32("EVENTS_REPLICAS", 1)),
+		}
+		if util.GetEnvBool("EVENTS_MANAGE_STREAM", true) {
+			err = events.EnsureStream(ctx, js, stream)
+		} else {
+			err = events.CheckStream(ctx, js, stream)
+		}
+	}
+	var relay *events.Relay
+	if err == nil {
+		relay, err = events.NewRelay(events.RelayOptions{Product: product, Source: e.Store, JetStream: js})
+	}
+	if err != nil {
+		natsx.Close(nc)
+		return nil, fmt.Errorf("outbox: %w", err)
+	}
+
+	e.nc, e.js = nc, js
+	e.ctx, e.cancel = context.WithCancel(ctx)
+	e.wg.Add(2)
+	go func() { defer e.wg.Done(); _ = relay.Run(e.ctx) }()
+	go func() { defer e.wg.Done(); e.purge(keep, keepInbox) }()
+	return e, nil
+}
+
+func envDuration(key string, fallback time.Duration) (time.Duration, error) {
+	v := os.Getenv(key)
+	if v == "" {
+		return fallback, nil
+	}
+	d, err := time.ParseDuration(v)
+	if err != nil || d < 0 {
+		return 0, fmt.Errorf("outbox: %s is %q: want a duration such as 168h", key, v)
+	}
+	return d, nil
+}
+
+// purge deletes old rows now and every hour, a batch at a time.
+func (e *Events) purge(keep, keepInbox time.Duration) {
+	const batch = 5000
+	each := func(age time.Duration, purge func(context.Context, time.Duration, int) (int64, error)) {
+		for n := int64(batch); age > 0 && n == batch && e.ctx.Err() == nil; {
+			var err error
+			if n, err = purge(e.ctx, age, batch); err != nil && e.ctx.Err() == nil {
+				log.Printf("%v", err)
+			}
+		}
+	}
+	tick := time.NewTicker(time.Hour)
+	defer tick.Stop()
+	for {
+		each(keep, e.Store.Purge)
+		each(keepInbox, e.Store.PurgeInbox)
+		select {
+		case <-e.ctx.Done():
+			return
+		case <-tick.C:
+		}
+	}
+}
+
+// Subscribe hands the events of a stream, as a rule that of another service, to h
+// until Close: each event once, since the handler runs in the transaction that
+// TxFrom returns (see Store.Do). The replicas that use the same durable name share
+// the events. filters are subjects such as billing.invoice.>; none is every event.
+// An error says that the stream, the name or the rights are wrong.
+func (e *Events) Subscribe(stream, durable string, filters []string, h events.Handler) error {
+	if e.js == nil {
+		return errors.New("outbox: NATS_URL is not set: there is nothing to subscribe to")
+	}
+	c, err := events.NewConsumer(e.ctx, events.ConsumeOptions{
+		JetStream: e.js, Stream: stream, Durable: durable, Filters: filters, Inbox: e.Store,
+	}, h)
+	if err != nil {
+		return err
+	}
+	e.wg.Add(1)
+	go func() {
+		defer e.wg.Done()
+		if err := c.Run(e.ctx); err != nil {
+			log.Printf("outbox: %s stopped: %v", durable, err)
+		}
+	}()
+	return nil
+}
+
+// Close stops the relay and the subscriptions, lets the handlers that run finish, and
+// closes the connection. The context of Start does the same when it ends, except for
+// the connection.
+func (e *Events) Close() {
+	if e.nc == nil {
+		return
+	}
+	e.cancel()
+	e.wg.Wait()
+	natsx.Close(e.nc)
+}

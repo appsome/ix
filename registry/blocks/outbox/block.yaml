@@ -1,0 +1,90 @@
+# Runtime-glue block (docs/DESIGN.md §6).
+#
+# Domain events in the transaction of the change they describe (a transactional
+# outbox), published to NATS JetStream in order, and consumed once. The envelope, the
+# relay and the consumer are imported from github.com/appsome/ix/runtime/events; this
+# block vendors the tables, their sqlc queries, the store that implements
+# events.Source and events.Inbox, and the wiring from the environment.
+name: outbox
+version: 0.1.0
+category: runtime-glue
+summary: Domain events written in the caller's transaction, relayed to NATS JetStream in order, consumed once.
+
+requires:
+  - core-schema
+  - graphql-server
+
+runtime:
+  module: github.com/appsome/ix/runtime
+  version: v0.9.0
+  packages: [events, natsx]
+
+vars:
+  - { name: Module, from: module }
+
+files:
+  - { src: outbox.sql,       dest: internal/datastore/queries/outbox.sql, raw: true }
+  - { src: store.go.tmpl,    dest: internal/outbox/store.go }
+  - { src: inbox.go.tmpl,    dest: internal/outbox/inbox.go }
+  - { src: wire.go.tmpl,     dest: internal/outbox/wire.go }
+
+patches:
+  - file: internal/datastore/schema.sql
+    anchor: 'CREATE SCHEMA IF NOT EXISTS "public";'
+    present: "CREATE TABLE outbox_events"
+    insert: |
+      -- Events of this service, written in the transaction of the change (outbox block).
+      -- seq orders them as they are written; published_seq as they are published, and is
+      -- the cursor of a replay: a seq can commit after a higher one, a published_seq
+      -- cannot. data is json and not jsonb, which would rewrite it: what is published is
+      -- what was appended, byte for byte.
+      CREATE TABLE outbox_events (
+          seq           bigserial   PRIMARY KEY,
+          id            uuid        NOT NULL UNIQUE,
+          org_id        text        NOT NULL,
+          type          text        NOT NULL,
+          subject       text        NOT NULL DEFAULT '',
+          actor         text        NOT NULL DEFAULT '',
+          traceparent   text        NOT NULL DEFAULT '',
+          event_time    timestamptz NOT NULL,
+          data          json        NOT NULL,
+          created_at    timestamptz NOT NULL DEFAULT now(),
+          published_at  timestamptz,
+          published_seq bigint      UNIQUE
+      );
+      CREATE INDEX outbox_events_unpublished ON outbox_events (seq) WHERE published_at IS NULL;
+      CREATE INDEX outbox_events_org_published ON outbox_events (org_id, published_seq) WHERE published_seq IS NOT NULL;
+      CREATE INDEX outbox_events_published_at ON outbox_events (published_at) WHERE published_at IS NOT NULL;
+      -- One row: the relay that holds it publishes, and it counts published_seq.
+      CREATE TABLE outbox_relay (
+          id            integer PRIMARY KEY CHECK (id = 1),
+          published_seq bigint  NOT NULL
+      );
+      -- The events that each consumer has handled, so that it handles each once. The id
+      -- is text: another service may not use a UUID.
+      CREATE TABLE inbox_events (
+          consumer   text        NOT NULL,
+          event_id   text        NOT NULL,
+          handled_at timestamptz NOT NULL DEFAULT now(),
+          PRIMARY KEY (consumer, event_id)
+      );
+      CREATE INDEX inbox_events_handled_at ON inbox_events (handled_at);
+  # Start the relay with the API. To relay from cmd/worker instead, move these lines
+  # there: every process that runs them relays, one round at a time.
+  - file: cmd/api/main.go
+    anchor: "// ix:wire-services"
+    present: "outbox.Start("
+    imports:
+      - "{{.Module}}/internal/outbox"
+    insert: |
+      domainEvents, err := outbox.Start(shutdownCtx, database)
+      if err != nil {
+      	log.Fatalf("outbox: %v", err)
+      }
+      defer domainEvents.Close()
+      _ = domainEvents // .Store.Append in a mutation; .Subscribe for the events of another service
+
+hooks:
+  post_add:
+    - "go mod tidy"
+    - "echo 'Next: run `ix migrate new outbox` and `ix generate`, then set NATS_URL and EVENTS_PRODUCT (see the README of the block). Record events with Store.Append inside the transaction of the change. If a patch reported a missing anchor, run `ix upgrade graphql-server`, then `ix add outbox` again.'"

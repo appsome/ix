@@ -69,7 +69,7 @@ func assembleProject(t *testing.T) *assembled {
 	appendProductsTable(t, root)
 
 	for _, block := range []string{
-		"authz", "auth-jwt", "oidc-bff", "metrics", "pubsub", "jobs", "admin-cli",
+		"authz", "auth-jwt", "oidc-bff", "metrics", "pubsub", "jobs", "outbox", "admin-cli",
 		"docker", "compose", "helm",
 		"ci-github", "ci-gitlab", "admin-svelte",
 		// jobs-admin requires both jobs and admin-svelte, so it comes last.
