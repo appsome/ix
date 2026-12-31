@@ -33,6 +33,14 @@ func New(database *sql.DB) *Store {
 	return &Store{db: database, q: db.New(database)}
 }
 
+// WithTx returns the store that reads in the transaction, as db.Queries.WithTx does.
+// What writes in a transaction asks this one: its Scope, Get, Status and SubtreeIDs
+// see what the transaction sees and need no second connection. Asking the store of
+// the pool there holds one connection and waits for another, and with as many
+// transactions as connections none of them gets it. Put begins a transaction of its
+// own also then.
+func (s *Store) WithTx(tx *sql.Tx) *Store { return &Store{db: s.db, q: s.q.WithTx(tx)} }
+
 // Scope answers which orgs a request may see, from its principal and these tenants,
 // and refuses a write to a tenant that is not active.
 func (s *Store) Scope() *tenancy.Scoper { return tenancy.NewScoper(s.SubtreeIDs, s.Status) }

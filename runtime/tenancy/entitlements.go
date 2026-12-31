@@ -38,7 +38,9 @@ type Entitlements struct {
 
 // Limit is one limit of an entitlement document.
 type Limit struct {
-	Value int64 `json:"value"`
+	// Value is nil when the document has none, or null. Such a limit is not enforced:
+	// it is not a limit of 0.
+	Value *int64 `json:"value"`
 	// Enforcement is hard for a limit that refuses what goes beyond it, and soft for
 	// one that the platform only bills.
 	Enforcement string `json:"enforcement"`
@@ -169,10 +171,15 @@ func (e *Enforcer) CheckLimit(ctx context.Context, orgID, limit string, delta in
 		return nil
 	}
 	log := e.logger().With("limit", limit, "org", orgID, "entitlements_version", doc.Version)
-	if l.Value < 0 {
-		log.Error("tenancy: a limit with a negative value is not enforced", "value", l.Value)
+	switch {
+	case l.Value == nil:
+		log.Error("tenancy: a limit without a value is not enforced")
+		return nil
+	case *l.Value < 0:
+		log.Error("tenancy: a limit with a negative value is not enforced", "value", *l.Value)
 		return nil
 	}
+	value := *l.Value
 
 	orgs := []string{orgID}
 	switch l.Scope {
@@ -202,8 +209,8 @@ func (e *Enforcer) CheckLimit(ctx context.Context, orgID, limit string, delta in
 		return fmt.Errorf("tenancy: counting %s for org %s: %w", limit, orgID, err)
 	}
 	// Not current+delta, which can be more than an int64 holds.
-	if current > l.Value-delta {
-		return &LimitExceededError{Key: limit, Limit: l.Value, Current: current, Requested: delta}
+	if current > value-delta {
+		return &LimitExceededError{Key: limit, Limit: value, Current: current, Requested: delta}
 	}
 	return nil
 }
