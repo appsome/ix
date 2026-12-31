@@ -21,6 +21,14 @@ A service that serves many tenants, and shows a request the rows of its orgs.
   makes a request ask once; a WebSocket gets no memo.
 - `auth`: `CanonicalOrgID` is the one rule for the form in which the id of an org is
   stored and compared, the same that a verifier and a signer apply to a token.
+- `tenancy/controlplane`: the API that a platform provisions and manages the tenants
+  of a service with. `New` returns its handler for a store of tenants (`Tenants`,
+  which the `tenancy` block implements): the manifest, the health, the put of a
+  tenant, suspend, resume and cancel, and the stored entitlements. The other calls
+  of its OpenAPI document (`Spec`) answer 501. Every request needs the token of a
+  service with the permission `<product>.tenant.manage`.
+- `tenancy`: `PutInput` and `PutResult`, the document of a tenant and what a put did
+  with it.
 
 ## v0.9.0
 
