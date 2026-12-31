@@ -85,18 +85,28 @@ func TestValidate_Helm(t *testing.T) {
 		t.Errorf("the chart has the control plane without controlPlane.enabled:\n%s", out)
 	}
 	// The control plane: its port on the api, a Service of its own, and a policy that
-	// lets everybody reach the api and nobody the control plane until someone is named.
+	// lets everybody reach every port but that of the control plane, which nobody
+	// reaches until someone is named. A policy that names only the port of the api
+	// would close the others, such as that of the metrics.
 	out, err = runTool(p.root, "helm", "template", chart, "--set", "controlPlane.enabled=true")
 	if err != nil {
 		t.Errorf("helm template failed to render with controlPlane.enabled:\n%s", out)
 	}
-	for _, want := range []string{"name: control\n", "containerPort: 9412", `value: ":9412"`, "kind: NetworkPolicy", "- port: http"} {
+	for _, want := range []string{"name: control\n", "containerPort: 9412", `value: ":9412"`, "kind: NetworkPolicy",
+		"{ protocol: TCP, port: 1, endPort: 9411 }", "{ protocol: TCP, port: 9413, endPort: 65535 }", "{ protocol: UDP, port: 1, endPort: 65535 }"} {
 		if !strings.Contains(out, want) {
 			t.Errorf("%q is missing with controlPlane.enabled:\n%s", want, out)
 		}
 	}
 	if strings.Contains(out, "- port: control") {
 		t.Errorf("the control plane is open without controlPlane.allowFrom:\n%s", out)
+	}
+	// The first and the last port have nothing before and nothing after them.
+	for port, never := range map[string]string{"1": "endPort: 0 ", "65535": "port: 65536"} {
+		out, err = runTool(p.root, "helm", "template", chart, "--set", "controlPlane.enabled=true,controlPlane.port="+port)
+		if err != nil || strings.Contains(out, never) || strings.Count(out, "protocol: TCP, port:") != 1 {
+			t.Errorf("the policy for the control port %s: %v\n%s", port, err, out)
+		}
 	}
 	out, err = runTool(p.root, "helm", "template", chart, "--set", "controlPlane.enabled=true",
 		"--set", "controlPlane.allowFrom[0].podSelector.matchLabels.app=console")

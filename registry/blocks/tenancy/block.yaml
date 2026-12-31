@@ -70,7 +70,7 @@ patches:
       - "github.com/appsome/ix/runtime/tenancy"
     insert: |
       query = tenancy.Memo(query)
-  # The control plane, on a listener of its own. It is not served until AUTH_JWKS_URL
+  # The control plane, on a listener of its own. It is not served until CONTROL_ADDR
   # is set.
   - file: cmd/api/main.go
     anchor: "// ix:wire-services"

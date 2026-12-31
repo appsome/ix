@@ -37,16 +37,17 @@ func (c *ControlPlane) Wait() {
 // never reachable where the API for users is. Only a service of the platform with the
 // permission "<product>.tenant.manage" gets an answer.
 //
+//	CONTROL_ADDR     where to listen, such as :9412. Without it the control plane is
+//	                 not served: a port is opened only where somebody asked for it
 //	AUTH_JWKS_URL    where the platform publishes the keys of its tokens. Without it
 //	                 the control plane is not served: it never runs without a check
 //	AUTH_ISSUER      the issuer of those tokens; required with AUTH_JWKS_URL
 //	AUTH_AUDIENCE    the name of this service in those tokens; required with AUTH_JWKS_URL
 //	TENANCY_PRODUCT  the product, such as billing; EVENTS_PRODUCT when not set
-//	CONTROL_ADDR     where to listen; :9412 when not set
 func StartControlPlane(ctx context.Context, database *sql.DB, store *Store) (*ControlPlane, error) {
-	jwks := os.Getenv("AUTH_JWKS_URL")
-	if jwks == "" {
-		log.Print("tenants: AUTH_JWKS_URL is not set: the control plane is not served")
+	addr, jwks := os.Getenv("CONTROL_ADDR"), os.Getenv("AUTH_JWKS_URL")
+	if addr == "" || jwks == "" {
+		log.Print("tenants: CONTROL_ADDR and AUTH_JWKS_URL are not both set: the control plane is not served")
 		return &ControlPlane{}, nil
 	}
 	verifier, err := auth.NewJWKSVerifier(auth.JWKSVerifierOptions{
@@ -62,9 +63,10 @@ func StartControlPlane(ctx context.Context, database *sql.DB, store *Store) (*Co
 		Checks:   map[string]func(context.Context) error{"database": database.PingContext},
 	})
 	if err != nil {
-		return nil, fmt.Errorf("tenants: set TENANCY_PRODUCT: %w", err)
+		// The product (TENANCY_PRODUCT), or the config schema of the manifest.
+		return nil, fmt.Errorf("tenants: control plane: %w", err)
 	}
-	listener, err := net.Listen("tcp", util.GetEnv("CONTROL_ADDR", ":9412"))
+	listener, err := net.Listen("tcp", addr)
 	if err != nil {
 		return nil, fmt.Errorf("tenants: control plane: %w", err)
 	}
@@ -72,7 +74,7 @@ func StartControlPlane(ctx context.Context, database *sql.DB, store *Store) (*Co
 		Handler:           handler,
 		ReadHeaderTimeout: 5 * time.Second,
 		ReadTimeout:       30 * time.Second,
-		WriteTimeout:      60 * time.Second,
+		WriteTimeout:      60 * time.Second, // more than the 30 seconds a request gets
 		IdleTimeout:       2 * time.Minute,
 	}
 	c := &ControlPlane{Addr: listener.Addr().String(), done: make(chan struct{})}

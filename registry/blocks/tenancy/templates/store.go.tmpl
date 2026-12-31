@@ -197,11 +197,18 @@ func orEmpty(doc json.RawMessage) json.RawMessage {
 
 // putError names a unique value that another tenant has as tenancy.ErrConflict. So is
 // a deadlock (40P01): two puts that each ask for a hostname of the other wait for
-// each other, and one after the other they would both be a conflict.
+// each other, and one after the other they would both be a conflict. Text that is
+// JSON and that jsonb does not take (22P02, 22P05), such as half of a surrogate pair,
+// is a document that is not valid.
 func putError(orgID string, err error) error {
 	var pqErr *pq.Error
-	if errors.As(err, &pqErr) && (pqErr.Code == "23505" || pqErr.Code == "40P01") {
-		return fmt.Errorf("%w (%s)", tenancy.ErrConflict, cmp.Or(pqErr.Constraint, "deadlock"))
+	if errors.As(err, &pqErr) {
+		switch pqErr.Code {
+		case "23505", "40P01":
+			return fmt.Errorf("%w (%s)", tenancy.ErrConflict, cmp.Or(pqErr.Constraint, "deadlock"))
+		case "22P02", "22P05":
+			return &tenancy.InvalidError{Field: "body", Reason: "has text that cannot be stored"}
+		}
 	}
 	return fmt.Errorf("tenants: put %s: %w", orgID, err)
 }

@@ -17,8 +17,10 @@ spec:
   selector:
     {{- include "app.selectorLabels" . | nindent 4 }}
 ---
-# A policy that selects the pods refuses what it does not name, so the port of the
-# api is named too, for everybody as before.
+# A policy that selects the pods refuses what it does not name. Only the control port
+# is to be closed, so every other TCP and UDP port is named, for everybody as before:
+# that of the api, and what else the pod serves, such as its metrics. The ranges need
+# Kubernetes 1.25 and a network plugin that knows endPort.
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
@@ -32,9 +34,15 @@ spec:
   policyTypes:
     - Ingress
   ingress:
+    {{- $control := int .Values.controlPlane.port }}
     - ports:
-        - port: http
-          protocol: TCP
+        {{- if gt $control 1 }}
+        - { protocol: TCP, port: 1, endPort: {{ sub $control 1 }} }
+        {{- end }}
+        {{- if lt $control 65535 }}
+        - { protocol: TCP, port: {{ add $control 1 }}, endPort: 65535 }
+        {{- end }}
+        - { protocol: UDP, port: 1, endPort: 65535 }
     {{- with .Values.controlPlane.allowFrom }}
     - from:
         {{- toYaml . | nindent 8 }}

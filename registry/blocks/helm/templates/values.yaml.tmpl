@@ -45,9 +45,10 @@ worker:
 # The control plane of the tenancy block (`ix add tenancy`): the API that a platform
 # manages the tenants with, on a port of its own. When enabled the api gets
 # CONTROL_ADDR, the port gets a Service of its own (<name>-control, ClusterIP), and
-# a NetworkPolicy lets only the pods named by allowFrom reach it. Set
-# env.AUTH_JWKS_URL, env.AUTH_ISSUER and env.AUTH_AUDIENCE as well: without them the
-# api does not serve it.
+# a NetworkPolicy lets only the pods named by allowFrom reach it; every other port of
+# the pods stays as open as it was. Set env.AUTH_JWKS_URL, env.AUTH_ISSUER and
+# env.AUTH_AUDIENCE as well: without them the api does not serve it. When not
+# enabled the api has no CONTROL_ADDR, and does not serve it either.
 controlPlane:
   enabled: false
   port: 9412
@@ -74,6 +75,9 @@ natsCredsSecret: ""
 env:
   SSL_MODE: require
   REST_PORT: "8080"
+  # The connections one pod of the api opens to the database at most (25 when not
+  # set, 0 for no limit). All pods together must stay below its max_connections.
+  # DB_MAX_OPEN_CONNS: "25"
 
 resources:
   requests:

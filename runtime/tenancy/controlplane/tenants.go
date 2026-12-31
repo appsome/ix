@@ -12,6 +12,7 @@ import (
 
 	"github.com/go-chi/chi/v5"
 
+	"github.com/appsome/ix/runtime/auth"
 	"github.com/appsome/ix/runtime/tenancy"
 )
 
@@ -106,6 +107,16 @@ func (s *server) putTenant(w http.ResponseWriter, r *http.Request) {
 		writeInvalid(w, field, reason)
 		return
 	}
+	if in.Config != nil {
+		// Also a config that is older than the stored one, which the store ignores.
+		if details := s.configProblems(in.Config); len(details) > 0 {
+			s.writeJSON(w, http.StatusBadRequest, problem{
+				Status: http.StatusText(http.StatusBadRequest), Error: codeInvalidConfig,
+				Field: details[0].Field, Message: details[0].Message, Details: details,
+			})
+			return
+		}
+	}
 	if in.Entitlements != nil {
 		// An entitlement document that names an org was made for that org.
 		var owner struct {
@@ -137,8 +148,18 @@ func (s *server) putTenant(w http.ResponseWriter, r *http.Request) {
 	case err != nil:
 		s.storeError(w, "put tenant", id, err)
 	default:
+		s.wrote(r, "put", res.Tenant)
 		s.writeJSON(w, http.StatusOK, stateOf(res.Tenant))
 	}
+}
+
+// wrote notes which service changed a tenant, and what the tenant is like then.
+func (s *server) wrote(r *http.Request, action string, t tenancy.Tenant) {
+	by := ""
+	if p, ok := auth.PrincipalFrom(r.Context()); ok {
+		by = p.Subject
+	}
+	s.Logger.Info("control plane: "+action, "org", t.OrgID, "by", by, "status", t.Status, "version", t.Version)
 }
 
 func isNull(doc json.RawMessage) bool {
@@ -203,6 +224,7 @@ func (s *server) setStatus(status tenancy.Status) http.HandlerFunc {
 		case err != nil:
 			s.storeError(w, "set tenant status", id, err)
 		default:
+			s.wrote(r, "asked for the status "+string(status), t)
 			s.writeJSON(w, http.StatusOK, stateOf(t))
 		}
 	}

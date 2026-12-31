@@ -16,6 +16,7 @@ import (
 	"log"
 	"os"
 	"os/signal"
+	"strconv"
 	"syscall"
 
 	_ "github.com/lib/pq"
@@ -34,6 +35,14 @@ func main() {
 		log.Fatalf("db open: %v", err)
 	}
 	defer func() { _ = database.Close() }()
+	// A limit, so that a burst of requests waits for a connection, and does not use
+	// up those of the database. All replicas together must stay below its
+	// max_connections. 0 is no limit.
+	maxConns, err := strconv.Atoi(getenv("DB_MAX_OPEN_CONNS", "25"))
+	if err != nil {
+		log.Fatalf("DB_MAX_OPEN_CONNS: %v", err)
+	}
+	database.SetMaxOpenConns(maxConns)
 
 	shutdownCtx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()

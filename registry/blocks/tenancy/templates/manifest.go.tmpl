@@ -17,6 +17,7 @@ func Manifest(product string) controlplane.Manifest {
 		// Resources:   []string{"invoice"},
 		// Permissions: []string{product + ".invoice.read", product + ".invoice.write"},
 		// Events:      []string{product + ".invoice.paid"},
+		// ConfigSchema: json.RawMessage(`{"type": "object", "additionalProperties": false, "properties": {…}}`),
 	}
 	if info, ok := debug.ReadBuildInfo(); ok && info.Main.Version != "" && info.Main.Version != "(devel)" {
 		m.Version = info.Main.Version

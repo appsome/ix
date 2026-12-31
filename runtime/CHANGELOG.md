@@ -26,7 +26,10 @@ A service that serves many tenants, and shows a request the rows of its orgs.
   which the `tenancy` block implements): the manifest, the health, the put of a
   tenant, suspend, resume and cancel, and the stored entitlements. The other calls
   of its OpenAPI document (`Spec`) answer 501. Every request needs the token of a
-  service with the permission `<product>.tenant.manage`.
+  service with the permission `<product>.tenant.manage`, and gets 30 seconds. A put is
+  refused with `invalid_config`, and every setting that is wrong, when the config
+  does not fit `Manifest.ConfigSchema`; `New` refuses a schema that allows settings
+  it does not name.
 - `tenancy`: `PutInput` and `PutResult`, the document of a tenant and what a put did
   with it.
 

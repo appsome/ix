@@ -18,6 +18,7 @@ import (
 	"github.com/santhosh-tekuri/jsonschema/v6"
 	"gopkg.in/yaml.v3"
 
+	"github.com/appsome/ix/runtime/auth"
 	"github.com/appsome/ix/runtime/auth/authtest"
 	"github.com/appsome/ix/runtime/tenancy"
 )
@@ -26,20 +27,37 @@ const (
 	audience = "billing"
 	org      = "0b8f3c1e-5d2a-4f6b-9c7d-1e2f3a4b5c6d"
 	label    = "0b8f3c1e5d2a4f6b9c7d1e2f3a4b5c6d"
+
+	// configSchema is the schema of the tenant config of the service of the tests.
+	configSchema = `{
+		"type": "object",
+		"additionalProperties": false,
+		"properties": {
+			"retention_days": {"type": "integer", "minimum": 1, "maximum": 3650},
+			"regions": {"type": "array", "items": {"enum": ["eu", "us"]}},
+			"tag": {"anyOf": [{"type": "string", "maxLength": 3}, {"type": "string", "pattern": "^#"}]},
+			"contact": {
+				"type": "object", "additionalProperties": false, "required": ["email"],
+				"properties": {"email": {"type": "string"}, "on/off": {"type": "boolean"}}
+			}
+		}
+	}`
 )
 
 // fakeTenants answers with what a test put in it and notes what it was asked.
 type fakeTenants struct {
-	tenant tenancy.Tenant
-	err    error
-	put    tenancy.PutInput
-	status tenancy.Status
-	calls  int
+	tenant   tenancy.Tenant
+	err      error
+	put      tenancy.PutInput
+	status   tenancy.Status
+	calls    int
+	deadline time.Time // of the context of the last put
 }
 
-func (f *fakeTenants) Put(_ context.Context, orgID string, in tenancy.PutInput) (tenancy.PutResult, error) {
+func (f *fakeTenants) Put(ctx context.Context, orgID string, in tenancy.PutInput) (tenancy.PutResult, error) {
 	f.calls++
 	f.put = in
+	f.deadline, _ = ctx.Deadline()
 	f.tenant.OrgID = orgID
 	return tenancy.PutResult{Tenant: f.tenant}, f.err
 }
@@ -59,30 +77,38 @@ type plane struct {
 	tenants *fakeTenants
 	token   string
 	spec    *specDoc
+	log     *bytes.Buffer // what the control plane logged
 }
 
 func newPlane(t *testing.T, checks map[string]func(context.Context) error) *plane {
 	t.Helper()
 	platform := authtest.NewPlatform(t, "https://platform.test")
 	tenants := &fakeTenants{tenant: tenancy.Tenant{Status: tenancy.StatusActive, UpdatedAt: time.Now()}}
+	var log bytes.Buffer
 	h, err := New(Options{
 		Verifier: platform.Verifier(t, audience),
-		Manifest: Manifest{Product: "billing", Service: "billing-api", Version: "1.2.3"},
+		Manifest: Manifest{Product: "billing", Service: "billing-api", Version: "1.2.3", ConfigSchema: json.RawMessage(configSchema)},
 		Tenants:  tenants,
 		Checks:   checks,
-		Logger:   slog.New(slog.DiscardHandler),
+		Logger:   slog.New(slog.NewTextHandler(&log, nil)),
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	return &plane{t, h, tenants, platform.ServiceToken(t, audience, "console", "billing.tenant.manage"), loadSpec(t)}
+	return &plane{t, h, tenants, platform.ServiceToken(t, audience, "console", "billing.tenant.manage"), loadSpec(t), &log}
 }
 
 // call sends the request with the token of the platform and checks the answer against
 // the spec: the status must be one of the operation, and the body must fit its schema.
 func (p *plane) call(method, path, body string, header ...string) (*http.Response, map[string]any) {
 	p.t.Helper()
-	res, raw := p.send(p.token, method, path, body, header...)
+	return p.callAs(p.token, method, path, body, header...)
+}
+
+// callAs is call with the token of somebody else, or with none.
+func (p *plane) callAs(token, method, path, body string, header ...string) (*http.Response, map[string]any) {
+	p.t.Helper()
+	res, raw := p.send(token, method, path, body, header...)
 	p.spec.check(p.t, method, path, res.StatusCode, raw)
 	var doc map[string]any
 	if len(raw) > 0 {
@@ -137,10 +163,40 @@ func TestOnlyAServiceWithThePermission(t *testing.T) {
 	} {
 		// Also a path that is not served: nothing is told to a caller without a token.
 		for _, path := range []string{"/manifest", "/health", "/tenants/" + org + ":suspend", "/nothing"} {
-			if res, _ := p.send(tc.token, "GET", path, ""); res.StatusCode != tc.want {
+			if res, _ := p.callAs(tc.token, "GET", path, ""); res.StatusCode != tc.want {
 				t.Errorf("%s, %s: got %d, want %d", name, path, res.StatusCode, tc.want)
 			}
 		}
+	}
+	// Why a token was refused is in the log, and not in the answer.
+	if !strings.Contains(p.log.String(), "control plane: refused") || !strings.Contains(p.log.String(), "path=/_control/v1/manifest") {
+		t.Errorf("the log does not say what was refused: %s", p.log)
+	}
+}
+
+// keysDown is the verifier of a service that cannot load the keys of the platform.
+type keysDown struct{}
+
+func (keysDown) Verify(context.Context, string) (*auth.Principal, error) {
+	return nil, fmt.Errorf("%w: dial tcp 10.0.0.5:443: connection refused", auth.ErrKeysUnavailable)
+}
+
+func TestWithoutTheKeysOfThePlatformEveryCallIs503(t *testing.T) {
+	tenants := &fakeTenants{}
+	var log bytes.Buffer
+	h, err := New(Options{Verifier: keysDown{}, Manifest: Manifest{Product: "billing"}, Tenants: tenants, Logger: slog.New(slog.NewTextHandler(&log, nil))})
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := &plane{t: t, handler: h, tenants: tenants, spec: loadSpec(t), log: &log}
+	for _, req := range [][2]string{{"GET", "/health"}, {"GET", "/manifest"}, {"PUT", "/tenants/" + org}, {"POST", "/tenants/" + org + ":suspend"}} {
+		res, doc := p.callAs("a token", req[0], req[1], `{}`)
+		if res.StatusCode != 503 || res.Header.Get("Retry-After") == "" || strings.Contains(fmt.Sprint(doc), "10.0.0.5") {
+			t.Errorf("%s %s: %d %v", req[0], req[1], res.StatusCode, doc)
+		}
+	}
+	if tenants.calls != 0 || !strings.Contains(log.String(), "10.0.0.5") {
+		t.Fatalf("the store was reached %d times; the log: %s", tenants.calls, &log)
 	}
 }
 
@@ -159,9 +215,9 @@ func TestAUserAndAServiceWithoutThePermissionAreForbidden(t *testing.T) {
 		"a service with a longer permission": platform.ServiceToken(t, audience, "console", "billing.tenant.manage.x"),
 	} {
 		for _, req := range [][2]string{{"GET", "/manifest"}, {"PUT", "/tenants/" + org}, {"POST", "/tenants/" + org + ":cancel"}, {"GET", "/nothing"}} {
-			res, raw := p.send(token, req[0], req[1], `{}`)
+			res, doc := p.callAs(token, req[0], req[1], `{}`)
 			if res.StatusCode != 403 {
-				t.Errorf("%s, %s %s: got %d %s, want 403", name, req[0], req[1], res.StatusCode, raw)
+				t.Errorf("%s, %s %s: got %d %v, want 403", name, req[0], req[1], res.StatusCode, doc)
 			}
 		}
 	}
@@ -185,6 +241,129 @@ func TestNewRefusesWhatCannotWork(t *testing.T) {
 			t.Errorf("%s: no error", name)
 		}
 	}
+	for name, schema := range map[string]string{
+		"a config schema that allows any setting":    `{"type": "object", "properties": {"retention_days": {"type": "integer"}}}`,
+		"a config schema that says so":               `{"additionalProperties": true}`,
+		"a config schema for the settings it leaves": `{"additionalProperties": {"type": "string"}}`,
+		"a config schema that is a list":             `[]`,
+		"a config schema that is no JSON":            `{`,
+		"a config schema that is no schema":          `{"additionalProperties": false, "type": "setting"}`,
+		"a config schema with properties of 5":       `{"additionalProperties": false, "properties": 5}`,
+	} {
+		o := Options{Verifier: v, Manifest: Manifest{Product: "billing", ConfigSchema: json.RawMessage(schema)}, Tenants: &fakeTenants{}}
+		if _, err := New(o); err == nil || !strings.Contains(err.Error(), "config schema") {
+			t.Errorf("%s: %v", name, err)
+		}
+	}
+}
+
+// putConfig puts a tenant with the config, and returns the status and the details of
+// the answer.
+func (p *plane) putConfig(config string) (int, []problemDetail) {
+	p.t.Helper()
+	res, doc := p.call("PUT", "/tenants/"+org, `{"path": "`+label+`", "slug": "acme", "config": `+config+`}`)
+	var details []problemDetail
+	list, _ := doc["details"].([]any)
+	for _, item := range list {
+		detail := item.(map[string]any)
+		details = append(details, problemDetail{str(detail["field"]), str(detail["message"])})
+	}
+	if res.StatusCode == 400 && (doc["error"] != "invalid_config" || len(details) == 0 ||
+		details[0] != problemDetail{str(doc["field"]), str(doc["message"])}) {
+		p.t.Fatalf("config %s: %v", config, doc)
+	}
+	return res.StatusCode, details
+}
+
+func TestPutTenantRefusesAConfigThatDoesNotFitTheSchema(t *testing.T) {
+	p := newPlane(t, nil)
+	const notASetting, required = "is not a setting of the tenant config", "is required"
+	for _, tc := range []struct {
+		config string
+		want   []problemDetail // "" is a message of the schema
+	}{
+		{`{"version": 1, "colour": "red"}`, []problemDetail{{"config.colour", notASetting}}},
+		{`{"version": 1, "retention_days": "30"}`, []problemDetail{{"config.retention_days", ""}}},
+		{`{"version": 1, "retention_days": 3651}`, []problemDetail{{"config.retention_days", ""}}},
+		{`{"version": 1, "retention_days": 1.5}`, []problemDetail{{"config.retention_days", ""}}},
+		{`{"version": 1, "regions": ["eu", "mars", "us", 5]}`, []problemDetail{{"config.regions[1]", ""}, {"config.regions[3]", ""}}},
+		{`{"version": 1, "contact": {}}`, []problemDetail{{"config.contact.email", required}}},
+		// What two branches of the schema say alike is said once.
+		{`{"version": 1, "tag": 5}`, []problemDetail{{"config.tag", ""}}},
+		{`{"version": 1, "contact": {"email": "a@b.example", "on/off": "on"}}`, []problemDetail{{"config.contact.on/off", ""}}},
+		// Every setting that is wrong, in the order of the names.
+		{`{"version": 1, "zone": 1, "retention_days": 0, "contact": {"phone": "1"}, "colour": "red"}`, []problemDetail{
+			{"config.colour", notASetting}, {"config.contact.email", required}, {"config.contact.phone", notASetting},
+			{"config.retention_days", ""}, {"config.zone", notASetting},
+		}},
+	} {
+		status, got := p.putConfig(tc.config)
+		if status != 400 || len(got) != len(tc.want) {
+			t.Errorf("%s: %d %v, want %v", tc.config, status, got, tc.want)
+			continue
+		}
+		for i, want := range tc.want {
+			if got[i].Field != want.Field || got[i].Message == "" || want.Message != "" && got[i].Message != want.Message {
+				t.Errorf("%s: detail %d is %v, want %v", tc.config, i, got[i], want)
+			}
+		}
+	}
+	if p.tenants.calls != 0 {
+		t.Fatalf("the store was reached %d times", p.tenants.calls)
+	}
+
+	fits := `{"version": 2, "retention_days": 3650, "regions": ["eu"], "contact": {"email": "a@b.example", "on/off": true}}`
+	if status, details := p.putConfig(fits); status != 200 || details != nil || !bytes.Contains(p.tenants.put.Config, []byte(`"regions"`)) {
+		t.Fatalf("a config that fits: %d %v, stored %s", status, details, p.tenants.put.Config)
+	}
+}
+
+func TestAConfigHasNoSettingsButThoseOfTheSchema(t *testing.T) {
+	platform := authtest.NewPlatform(t, "https://platform.test")
+	for name, tc := range map[string]struct {
+		schema, fits, refused, field string
+	}{
+		"no schema":        {``, `{"version": 1}`, `{"version": 1, "retention_days": 30}`, "config.retention_days"},
+		"a schema of null": {`null`, `{"version": 1}`, `{"version": 1, "retention_days": 30}`, "config.retention_days"},
+		"an empty schema":  {`{}`, `{"version": 0}`, `{"version": 0, "x": {}}`, "config.x"},
+		"no properties":    {`{"additionalProperties": false}`, `{"version": 1}`, `{"version": 1, "x": 1}`, "config.x"},
+		"a version of its own": {`{"additionalProperties": false, "properties": {"version": {"type": "integer", "minimum": 5}}}`,
+			`{"version": 5}`, `{"version": 4}`, "config.version"},
+	} {
+		tenants := &fakeTenants{tenant: tenancy.Tenant{Status: tenancy.StatusActive, UpdatedAt: time.Now()}}
+		h, err := New(Options{
+			Verifier: platform.Verifier(t, audience), Tenants: tenants, Logger: slog.New(slog.DiscardHandler),
+			Manifest: Manifest{Product: "billing", ConfigSchema: json.RawMessage(tc.schema)},
+		})
+		if err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+		p := &plane{t: t, handler: h, tenants: tenants, token: platform.ServiceToken(t, audience, "console", "billing.tenant.manage"), spec: loadSpec(t)}
+		if status, details := p.putConfig(tc.fits); status != 200 {
+			t.Errorf("%s: %s is refused: %v", name, tc.fits, details)
+		}
+		if status, details := p.putConfig(tc.refused); status != 400 || len(details) != 1 || details[0].Field != tc.field {
+			t.Errorf("%s: %s: %d %v", name, tc.refused, status, details)
+		}
+		if tenants.calls != 1 {
+			t.Errorf("%s: the store was reached %d times", name, tenants.calls)
+		}
+		// The manifest has the schema as the service wrote it.
+		if _, doc := p.call("GET", "/manifest", ""); fmt.Sprint(doc["config_schema"]) != fmt.Sprint(schemaOf(t, tc.schema)) {
+			t.Errorf("%s: the manifest has the schema %v", name, doc["config_schema"])
+		}
+	}
+}
+
+func schemaOf(t *testing.T, schema string) map[string]any {
+	t.Helper()
+	doc := map[string]any{}
+	if schema != "" && schema != "null" {
+		if err := json.Unmarshal([]byte(schema), &doc); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return doc
 }
 
 func TestManifest(t *testing.T) {
@@ -269,6 +448,25 @@ func TestPutTenant(t *testing.T) {
 	if in := p.tenants.put; in.Version != 0 || in.ParentID != "" || in.Parties != nil || in.Entitlements != nil || in.Config != nil || in.Hostnames != nil {
 		t.Fatalf("the store got %+v", in)
 	}
+}
+
+// A request ends before the listener gives up on its answer, and a write says in the
+// log which service made it.
+func TestARequestHasADeadlineAndAWriteIsLogged(t *testing.T) {
+	p := newPlane(t, nil)
+	p.expect("PUT", "/tenants/"+org, `{"path": "`+label+`", "slug": "acme"}`, 200, "", "")
+	if left := time.Until(p.tenants.deadline); left <= 0 || left > requestTimeout {
+		t.Errorf("a put has %v left", left)
+	}
+	p.expect("POST", "/tenants/"+org+":cancel", "", 200, "", "")
+	for _, want := range []string{"control plane: put", "status cancelled", "org=" + org, "by=svc:console"} {
+		if !strings.Contains(p.log.String(), want) {
+			t.Errorf("the log has no %q: %s", want, p.log)
+		}
+	}
+
+	p.tenants.err = context.DeadlineExceeded
+	p.expect("PUT", "/tenants/"+org, `{"path": "`+label+`", "slug": "acme"}`, 500, "internal_error", "")
 }
 
 func TestPutTenantRefusesADocumentThatIsNotValid(t *testing.T) {
@@ -477,8 +675,9 @@ func (s *specDoc) check(t *testing.T, method, url string, status int, body []byt
 		return // not an operation of the spec: the test looks at the answer itself
 	}
 	response, ok := responses[fmt.Sprint(status)].(map[string]any)
-	if !ok && status == http.StatusInternalServerError {
-		// Every operation can fail; the spec says so once, for all of them.
+	if !ok && (status == http.StatusInternalServerError || status == http.StatusServiceUnavailable) {
+		// Every operation can fail, or be without the keys for the tokens; the spec
+		// says so once, for all of them.
 		response, ok = map[string]any{"$ref": "#/components/responses/NotImplemented"}, true
 	}
 	if !ok {

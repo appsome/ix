@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/go-chi/chi/v5"
+	"github.com/santhosh-tekuri/jsonschema/v6"
 
 	"github.com/appsome/ix/runtime/auth"
 	"github.com/appsome/ix/runtime/events"
@@ -33,6 +34,7 @@ func Spec() []byte { return spec }
 // The values of "error" in an answer: what went wrong, for the program that called.
 const (
 	codeInvalidField     = "invalid_field"
+	codeInvalidConfig    = "invalid_config"
 	codeTooLarge         = "too_large"
 	codeNotFound         = "not_found"
 	codeMethodNotAllowed = "method_not_allowed"
@@ -47,6 +49,9 @@ const (
 const (
 	maxBodyBytes       = 1 << 20
 	healthCheckTimeout = 2 * time.Second
+	// requestTimeout is how long a request may take. It has to end before the
+	// listener gives up on writing the answer.
+	requestTimeout = 30 * time.Second
 )
 
 // Tenants keeps the tenants. The Store of the tenancy block fits.
@@ -77,7 +82,8 @@ type Manifest struct {
 	Events []string `json:"events"`
 	Meters []Meter  `json:"meters"`
 	// ConfigSchema is the JSON Schema of the tenant config; nil when the service has
-	// no settings.
+	// no settings. It must say "additionalProperties": false, and it does not name
+	// the version of the document. A put with a config that does not fit is refused.
 	ConfigSchema json.RawMessage `json:"config_schema"`
 }
 
@@ -99,18 +105,20 @@ type Options struct {
 	// Checks are run for GET /health, each for two seconds at most. The key is the
 	// name of the check in the answer, such as "database".
 	Checks map[string]func(context.Context) error
-	// Logger gets what a caller is not told: why a store or a check failed.
-	// slog.Default() when nil.
+	// Logger gets what a caller is not told: why a token was refused, and why a store
+	// or a check failed. It also gets who changed a tenant. slog.Default() when nil.
 	Logger *slog.Logger
 }
 
 type server struct {
 	Options
+	config *jsonschema.Schema
 }
 
 // New returns the handler of the control plane. It serves BasePath and answers every
 // other path with 404; every request, also one to a path that it does not serve,
-// needs the token of a service with the permission "<product>.tenant.manage".
+// needs the token of a service with the permission "<product>.tenant.manage". A
+// request gets 30 seconds: serve it with a longer time to write the answer.
 func New(o Options) (http.Handler, error) {
 	switch {
 	case o.Verifier == nil:
@@ -123,11 +131,18 @@ func New(o Options) (http.Handler, error) {
 	if o.Logger == nil {
 		o.Logger = slog.Default()
 	}
-	s := &server{o}
+	config, err := compileConfigSchema(o.Manifest.ConfigSchema)
+	if err != nil {
+		return nil, err
+	}
+	s := &server{o, config}
 
 	r := chi.NewRouter()
 	r.Use(
-		middleware.Authenticate(o.Verifier),
+		deadline,
+		middleware.Authenticate(o.Verifier, middleware.AuthOptions{OnRefuse: func(r *http.Request, err error) {
+			o.Logger.Warn("control plane: refused", "method", r.Method, "path", r.URL.Path, "error", err)
+		}}),
 		middleware.RequireService(),
 		middleware.RequirePerm(o.Manifest.Product+".tenant.manage"),
 	)
@@ -158,6 +173,16 @@ func New(o Options) (http.Handler, error) {
 	return r, nil
 }
 
+// deadline ends a request that the store keeps waiting: nothing is written then, and
+// the caller gets an answer.
+func deadline(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		ctx, cancel := context.WithTimeout(r.Context(), requestTimeout)
+		defer cancel()
+		next.ServeHTTP(w, r.WithContext(ctx))
+	})
+}
+
 func notImplemented(w http.ResponseWriter, _ *http.Request) {
 	writeError(w, http.StatusNotImplemented, codeNotImplemented)
 }
@@ -167,7 +192,7 @@ func (s *server) getManifest(w http.ResponseWriter, _ *http.Request) {
 	// A list that is nil would be null, and the platform reads arrays.
 	m.Resources, m.Permissions, m.Events = orEmpty(m.Resources), orEmpty(m.Permissions), orEmpty(m.Events)
 	m.Meters = orEmpty(m.Meters)
-	if len(m.ConfigSchema) == 0 {
+	if isNull(m.ConfigSchema) {
 		m.ConfigSchema = json.RawMessage(`{}`)
 	}
 	s.writeJSON(w, http.StatusOK, m)
@@ -218,10 +243,11 @@ func (s *server) getHealth(w http.ResponseWriter, r *http.Request) {
 
 // problem is the body of every answer that is no success.
 type problem struct {
-	Status  string `json:"status"`
-	Error   string `json:"error,omitempty"`
-	Field   string `json:"field,omitempty"`
-	Message string `json:"message,omitempty"`
+	Status  string          `json:"status"`
+	Error   string          `json:"error,omitempty"`
+	Field   string          `json:"field,omitempty"`
+	Message string          `json:"message,omitempty"`
+	Details []problemDetail `json:"details,omitempty"`
 }
 
 func (s *server) writeJSON(w http.ResponseWriter, status int, body any) {

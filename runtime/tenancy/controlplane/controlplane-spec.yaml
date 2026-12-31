@@ -15,7 +15,13 @@ info:
 
     A service answers an operation that it does not offer with 501 and the error
     `not_implemented`. Every operation can answer 500 with the error `internal_error`
-    when the service failed; such an answer never says why.
+    when the service failed; such an answer never says why. Every operation can also
+    answer 503, with a `Retry-After` header and an error, while the service cannot
+    load the keys that it checks the tokens with.
+
+    The calls that set the status of a tenant (suspend, resume, cancel) have no
+    version: the platform sends those of one tenant in order, and does not send an
+    older one again after a newer one.
   version: 1.0.0
 servers:
   - url: /_control/v1
@@ -54,11 +60,13 @@ paths:
         '403':
           $ref: '#/components/responses/Forbidden'
         '503':
-          description: A check failed
+          description: A check failed, or the token could not be checked (an error, and no health)
           content:
             application/json:
               schema:
-                $ref: '#/components/schemas/Health'
+                anyOf:
+                  - $ref: '#/components/schemas/Health'
+                  - $ref: '#/components/schemas/Error'
   /tenants/{orgId}:
     parameters:
       - $ref: '#/components/parameters/OrgId'
@@ -951,7 +959,7 @@ components:
         updated_at:
           type: string
           format: date-time
-          description: When the tenant was last written. Every accepted write sets it, also one that changed nothing else (the same or an older document)
+          description: When the tenant was last written. A put sets it, also one that changed nothing else. A document with a lower version than the stored one does not, and neither does a call for the status that the tenant has
     Manifest:
       type: object
       required:

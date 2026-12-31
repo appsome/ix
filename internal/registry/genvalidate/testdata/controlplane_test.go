@@ -7,6 +7,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -25,10 +26,13 @@ type platform struct {
 
 func newPlatform(t *testing.T, s *Store) *platform {
 	t.Helper()
+	return newPlatformOf(t, s, Manifest("widgets"))
+}
+
+func newPlatformOf(t *testing.T, s *Store, manifest controlplane.Manifest) *platform {
+	t.Helper()
 	issuer := authtest.NewPlatform(t, "https://platform.test")
-	h, err := controlplane.New(controlplane.Options{
-		Verifier: issuer.Verifier(t, "widgets"), Manifest: Manifest("widgets"), Tenants: s,
-	})
+	h, err := controlplane.New(controlplane.Options{Verifier: issuer.Verifier(t, "widgets"), Manifest: manifest, Tenants: s})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -92,6 +96,8 @@ func TestThePlatformProvisionsATenant(t *testing.T) {
 	p.want("PUT", "/tenants/"+c, body("org-c", "", a, b), 400, "field", "path")
 	p.want("PUT", "/tenants/"+c, body("C", "", a, c), 400, "field", "slug")
 	p.want("PUT", "/tenants/"+c, body("org-c", `, "parties": [{"name": "a\u0000b"}]`, a, c), 400, "field", "parties")
+	// Half of a surrogate pair is JSON, and the database does not take it.
+	p.want("PUT", "/tenants/"+c, body("org-c", `, "parties": [{"name": "a\ud83db"}]`, a, c), 400, "field", "body")
 	if _, err := s.Get(ctx, c); !errors.Is(err, tenancy.ErrNotFound) {
 		t.Fatalf("a refused document made a tenant: %v", err)
 	}
@@ -163,6 +169,36 @@ func TestThePlatformSuspendsResumesAndCancels(t *testing.T) {
 	}
 }
 
+func TestThePlatformSendsAConfigThatDoesNotFit(t *testing.T) {
+	s := open(t)
+	// A service that has no settings takes no settings.
+	p := newPlatform(t, s)
+	p.want("PUT", "/tenants/"+a, body("org-a", `, "config": {"version": 1}`, a), 200, "", "")
+	p.want("PUT", "/tenants/"+a, body("org-a", `, "config": {"version": 2, "retention_days": 30}`, a), 400, "error", "invalid_config")
+
+	manifest := Manifest("widgets")
+	manifest.ConfigSchema = json.RawMessage(`{
+		"type": "object", "additionalProperties": false,
+		"properties": {"retention_days": {"type": "integer", "minimum": 1}, "region": {"enum": ["eu", "us"]}}
+	}`)
+	p = newPlatformOf(t, s, manifest)
+	p.want("PUT", "/tenants/"+a, body("org-a", `, "config": {"version": 2, "retention_days": 30}`, a), 200, "", "")
+	refused := p.want("PUT", "/tenants/"+a, body("org-a",
+		`, "hostnames": ["a.example.com"], "config": {"version": 3, "retention_days": 0, "region": "moon", "colour": "red"}`, a), 400, "error", "invalid_config")
+	details, _ := refused["details"].([]any)
+	var fields []string
+	for _, detail := range details {
+		fields = append(fields, detail.(map[string]any)["field"].(string))
+	}
+	if !slices.Equal(fields, []string{"config.colour", "config.region", "config.retention_days"}) || refused["field"] != "config.colour" {
+		t.Fatalf("the answer names %v: %v", fields, refused)
+	}
+	// Nothing of the refused document is stored.
+	if got := get(t, s, a); got.ConfigVersion != 2 || !strings.Contains(string(got.Config), "30") || len(got.Hostnames) != 0 {
+		t.Fatalf("after a refused config: version %d, %s, hostnames %v", got.ConfigVersion, got.Config, got.Hostnames)
+	}
+}
+
 func TestThePlatformReadsTheEntitlements(t *testing.T) {
 	s := open(t)
 	p := newPlatform(t, s)
@@ -196,8 +232,15 @@ func TestStartControlPlane(t *testing.T) {
 		t.Fatalf("without AUTH_JWKS_URL: %q, %v", off.Addr, err)
 	}
 	off.Wait()
-
+	// Nor without an address: no port is opened that nobody asked for.
 	t.Setenv("AUTH_JWKS_URL", issuer.JWKSURL)
+	t.Setenv("CONTROL_ADDR", "")
+	if off, err = StartControlPlane(ctx, s.db, s); err != nil || off.Addr != "" {
+		t.Fatalf("without CONTROL_ADDR: %q, %v", off.Addr, err)
+	}
+	off.Wait()
+	t.Setenv("CONTROL_ADDR", "127.0.0.1:0")
+
 	if _, err := StartControlPlane(ctx, s.db, s); err == nil {
 		t.Fatal("no issuer and no audience, and no error")
 	}
