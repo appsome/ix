@@ -20,16 +20,21 @@ The block has no API for the platform yet: call `Store.Put` from your own handle
 
 A tenant is an org, known by the UUID the platform gave it. It has:
 
+- a parent, or none: that is its place in the tree.
 - `path`: the labels of the orgs from the root to the tenant, joined by dots. A label
   is the id of an org as 32 hex digits. The last label is the tenant, and the one
-  before it is its parent. At most 64 labels.
+  before it is its parent. At most 32 labels, which is as deep as `authz.Tree` goes.
+  The path is kept as the platform sent it with this tenant; the tree is read from
+  the parents.
 - `slug`: 3 to 32 lower-case letters, digits and `-`. Unique, and it never changes.
 - `org_key`: optional; 4 to 8 lower-case letters and digits. Unique, and it never
   changes: a tenant made without one does not get one later.
 - `status`: `active`, `suspended`, `cancelled`, `purging` or `purged`.
 - `parties`, `entitlements` and `config`: JSON of the platform. Entitlements and
   config each have a version.
-- hostnames: at most 20, each of one tenant.
+- hostnames: at most 20, each of one tenant. A hostname has no scheme and no path; a
+  port is cut off.
+- `version`: optional, the version of the whole document.
 
 ## The rules of a put
 
@@ -39,16 +44,40 @@ repeated:
 - a new tenant is active. A put never changes the status.
 - slug and org_key never change: `tenancy.ErrImmutable`.
 - a tenant that is being purged, or is purged, does not come back: `tenancy.ErrGone`.
-- path, parent, parties and hostnames are replaced. The paths of the tenants below
-  are not rewritten: the platform puts each with its own.
+- a document with a lower `version` than the stored one changes nothing, and
+  `PutResult.Stale` says so; that is no error. This is what keeps a retry, or a
+  slower sender, from undoing a newer document. A platform that sends no version
+  has to send the puts of one tenant in order. Once a tenant has a version, a
+  document without one is older.
+- path, parent, parties and hostnames are replaced. The tenants below move with their
+  parent at once. Their paths are not rewritten: the platform puts each with its own.
 - entitlements and config are each replaced unless the stored version is higher. An
-  older document is ignored, and `PutResult` says so; that is no error.
-- a slug, org_key or hostname of another tenant: `tenancy.ErrConflict`.
+  older one is ignored, and `PutResult` says so; that is no error. A version without
+  its document is not stored.
+- a slug, org_key or hostname of another tenant: `tenancy.ErrConflict`. To move a
+  hostname from one tenant to another, put the tenant that gives it up first: two
+  puts that swap hostnames are both a conflict.
 - a document that breaks a rule of its fields: a `*tenancy.InvalidError`, which names
-  the field.
+  the field. The character U+0000 in a string of the parties, the entitlements or the
+  config is such a break: the database cannot store it.
 
-Puts of one tenant at the same time run one after the other. A child can arrive
-before its parent.
+Puts of one tenant at the same time run one after the other.
+
+## The tree
+
+A tenant is below the parent it was put with, and so below everything that parent is
+below. `Store.SubtreeIDs` and `Store.InSubtree` walk these parents, and
+`Store.Parents` gives the same tree to `authz.Tree.Replace`.
+
+- A child can arrive before its parent. Until the parent arrives, the child is below
+  its parent only, and not below the orgs further up.
+- A tenant that is being purged, or is purged, is in no subtree. The tenants below it
+  still are.
+- Two tenants that each have the other as their parent, as can happen between two
+  puts that turn a tree over, are below each other until the second put arrives.
+  `authz.Tree.Replace` refuses such a tree and keeps the one before.
+- `InSubtree` takes the target only in the stored form of an id, lower case with
+  hyphens: any other form is no tenant.
 
 ## The orgs a request may see
 
@@ -66,6 +95,10 @@ about permissions; check those with the `authz` block.
 
 `Store.InSubtree` fits `middleware.ScopeChecker`, and `Store.Parents` fits
 `authz.Tree.Replace`.
+
+`tenancy.Memo` keeps the orgs of a caller for one request. A WebSocket gets none:
+each of its operations asks again, so a subscription sees a tenant that was put, or
+moved away, after it connected.
 
 ## An entity of a tenant
 
@@ -92,13 +125,23 @@ invoices := invoice.NewRepository(db.New(database), tenantStore.Scope())
 row, err := invoices.GetInvoice(ctx, id) // sql.ErrNoRows for a row of another org
 ```
 
+`--tenant` is for a new entity: `ix add` never writes over a file, so for an entity
+that exists it stops with an error and names the files. Delete them and run it again,
+or add `org_id = ANY(org_ids)` to the queries yourself.
+
+The `orgId` of the GraphQL type is the scalar `UUID`, which `graphql-server` binds to
+`uuid.UUID` from 0.3.1 on. A project made with an older one runs `ix upgrade
+graphql-server` first; without it gqlgen makes a resolver for `orgId` that you would
+have to write.
+
 A query you add to the file must take `org_ids` too: nothing checks that for you.
 The pages made with `--frontend` do not show or ask for the org; a row is made in the
 org of the caller.
 
 ## Limits
 
-- `SubtreeIDs` reads the path of every tenant. That is fine for some thousands of
-  tenants; beyond that, keep the path in an `ltree` column with a GiST index.
+- `SubtreeIDs` is one query that walks the parents down, with the index on
+  `parent_id`: a few milliseconds for a caller above some thousands of tenants. Without
+  `tenancy.Memo` every query of a request pays that.
 - The orgs of a request go to the database as an array. A caller above some tens of
   thousands of tenants needs a join on the path instead.

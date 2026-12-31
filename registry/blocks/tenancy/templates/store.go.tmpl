@@ -4,12 +4,15 @@
 package tenants
 
 import (
+	"bytes"
+	"cmp"
 	"context"
 	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"slices"
+	"strings"
 
 	"github.com/google/uuid"
 	"github.com/lib/pq"
@@ -38,8 +41,12 @@ type PutInput struct {
 	Path, ParentID, Slug, OrgKey string
 	Hostnames                    []string
 	Parties                      json.RawMessage // a JSON array; nil is none
+	// Version puts the documents of one tenant in order: a document with a lower
+	// version than the stored one changes nothing. A platform that sends none (0)
+	// has to send the puts of one tenant in order.
+	Version int64
 	// Entitlements and Config are nil when the document has none: then what is stored
-	// stays.
+	// stays, and the version next to it means nothing.
 	Entitlements, Config               json.RawMessage
 	EntitlementsVersion, ConfigVersion int64
 }
@@ -48,6 +55,9 @@ type PutInput struct {
 type PutResult struct {
 	Tenant  tenancy.Tenant
 	Created bool
+	// Stale is true when the document was older than the stored one: nothing changed,
+	// and Tenant is the stored one.
+	Stale bool
 	// EntitlementsApplied and ConfigApplied are false when the document had none, or
 	// an older version than the stored one.
 	EntitlementsApplied, ConfigApplied bool
@@ -58,11 +68,15 @@ type PutResult struct {
 //   - a new tenant is active;
 //   - slug and org_key never change: tenancy.ErrImmutable;
 //   - a tenant that is being purged, or is purged, does not come back: tenancy.ErrGone;
-//   - the place in the tree (path, parent) and the parties are replaced. The paths of
-//     the tenants below are not rewritten: the platform puts each with its own;
+//   - a document with a lower version than the stored one changes nothing, and that
+//     is no error: PutResult.Stale;
+//   - the place in the tree (path, parent) and the parties are replaced. The tenants
+//     below move with it at once, because the tree is the parent of each tenant; their
+//     paths are not rewritten, the platform puts each with its own;
 //   - entitlements and config are each replaced unless the stored version is higher;
-//     an older document is ignored, and that is no error;
-//   - the hostnames are replaced as a set;
+//     an older one is ignored, and that is no error;
+//   - the hostnames are replaced as a set. A hostname of another tenant is a conflict
+//     also when that tenant gives it up at the same time: one put frees it first;
 //   - a slug, org_key or hostname of another tenant: tenancy.ErrConflict;
 //   - a document that breaks a rule of its fields: a *tenancy.InvalidError.
 //
@@ -87,13 +101,31 @@ func (s *Store) Put(ctx context.Context, orgID string, in PutInput) (PutResult, 
 	if in.Parties == nil {
 		in.Parties = json.RawMessage("[]")
 	}
-	switch {
-	case !isJSON(in.Parties, '['):
-		return PutResult{}, &tenancy.InvalidError{Field: "parties", Reason: "must be a JSON array"}
-	case in.Entitlements != nil && !isJSON(in.Entitlements, '{'):
-		return PutResult{}, &tenancy.InvalidError{Field: "entitlements", Reason: "must be a JSON object"}
-	case in.Config != nil && !isJSON(in.Config, '{'):
-		return PutResult{}, &tenancy.InvalidError{Field: "config", Reason: "must be a JSON object"}
+	// A version without its document is the version of nothing: stored, it would keep
+	// later documents out.
+	if in.Entitlements == nil {
+		in.EntitlementsVersion = 0
+	}
+	if in.Config == nil {
+		in.ConfigVersion = 0
+	}
+	for _, d := range []struct {
+		field string
+		doc   json.RawMessage
+		first byte
+		kind  string
+	}{
+		{"parties", in.Parties, '[', "array"},
+		{"entitlements", in.Entitlements, '{', "object"},
+		{"config", in.Config, '{', "object"},
+	} {
+		switch {
+		case d.doc == nil:
+		case !json.Valid(d.doc) || d.doc[0] != d.first:
+			return PutResult{}, &tenancy.InvalidError{Field: d.field, Reason: "must be a JSON " + d.kind}
+		case hasNUL(d.doc):
+			return PutResult{}, &tenancy.InvalidError{Field: d.field, Reason: "must not have the character U+0000 in a string"}
+		}
 	}
 	id := uuid.MustParse(orgID)
 	var parent uuid.NullUUID
@@ -121,20 +153,27 @@ func (s *Store) Put(ctx context.Context, orgID string, in PutInput) (PutResult, 
 			OrgID: id, ParentID: parent, Path: in.Path, Slug: in.Slug,
 			OrgKey: sql.NullString{String: in.OrgKey, Valid: in.OrgKey != ""}, Parties: in.Parties,
 			Entitlements: orEmpty(in.Entitlements), EntitlementsVersion: in.EntitlementsVersion,
-			Config: orEmpty(in.Config), ConfigVersion: in.ConfigVersion,
+			Config: orEmpty(in.Config), ConfigVersion: in.ConfigVersion, Version: in.Version,
 		})
 	case err != nil:
 	case tenancy.Status(row.Status).Gone():
 		return PutResult{}, tenancy.ErrGone
 	case row.Slug != in.Slug || row.OrgKey.String != in.OrgKey:
 		return PutResult{}, tenancy.ErrImmutable
+	case in.Version < row.Version:
+		// A retry, or a slower sender: it must not undo the document that came after it.
+		stored, err := q.ListTenantHostnames(ctx, id)
+		if err != nil {
+			return PutResult{}, putError(orgID, err)
+		}
+		return PutResult{Tenant: tenant(row, stored), Stale: true}, nil
 	default:
 		res.EntitlementsApplied = in.Entitlements != nil && in.EntitlementsVersion >= row.EntitlementsVersion
 		res.ConfigApplied = in.Config != nil && in.ConfigVersion >= row.ConfigVersion
 		update := db.UpdateTenantParams{
 			OrgID: id, ParentID: parent, Path: in.Path, Parties: in.Parties,
 			Entitlements: row.Entitlements, EntitlementsVersion: row.EntitlementsVersion,
-			Config: row.Config, ConfigVersion: row.ConfigVersion,
+			Config: row.Config, ConfigVersion: row.ConfigVersion, Version: in.Version,
 		}
 		if res.EntitlementsApplied {
 			update.Entitlements, update.EntitlementsVersion = in.Entitlements, in.EntitlementsVersion
@@ -162,7 +201,19 @@ func (s *Store) Put(ctx context.Context, orgID string, in PutInput) (PutResult, 
 	return res, nil
 }
 
-func isJSON(doc json.RawMessage, first byte) bool { return json.Valid(doc) && doc[0] == first }
+// hasNUL reports whether a string of the document, a name or a value, has the
+// character U+0000: jsonb cannot store it.
+func hasNUL(doc json.RawMessage) bool {
+	for dec := json.NewDecoder(bytes.NewReader(doc)); ; {
+		token, err := dec.Token()
+		if err != nil {
+			return false // the end: the document is valid JSON
+		}
+		if text, ok := token.(string); ok && strings.ContainsRune(text, 0) {
+			return true
+		}
+	}
+}
 
 func orEmpty(doc json.RawMessage) json.RawMessage {
 	if doc == nil {
@@ -171,11 +222,13 @@ func orEmpty(doc json.RawMessage) json.RawMessage {
 	return doc
 }
 
-// putError names a unique value that another tenant has as tenancy.ErrConflict.
+// putError names a unique value that another tenant has as tenancy.ErrConflict. So is
+// a deadlock (40P01): two puts that each ask for a hostname of the other wait for
+// each other, and one after the other they would both be a conflict.
 func putError(orgID string, err error) error {
 	var pqErr *pq.Error
-	if errors.As(err, &pqErr) && pqErr.Code == "23505" {
-		return fmt.Errorf("%w (%s)", tenancy.ErrConflict, pqErr.Constraint)
+	if errors.As(err, &pqErr) && (pqErr.Code == "23505" || pqErr.Code == "40P01") {
+		return fmt.Errorf("%w (%s)", tenancy.ErrConflict, cmp.Or(pqErr.Constraint, "deadlock"))
 	}
 	return fmt.Errorf("tenants: put %s: %w", orgID, err)
 }
@@ -185,7 +238,7 @@ func tenant(row db.Tenant, hosts []string) tenancy.Tenant {
 		OrgID: row.OrgID.String(), Path: row.Path, Slug: row.Slug, OrgKey: row.OrgKey.String,
 		Status: tenancy.Status(row.Status), Parties: row.Parties,
 		Entitlements: row.Entitlements, EntitlementsVersion: row.EntitlementsVersion,
-		Config: row.Config, ConfigVersion: row.ConfigVersion,
+		Config: row.Config, ConfigVersion: row.ConfigVersion, Version: row.Version,
 		Hostnames: hosts, CreatedAt: row.CreatedAt, UpdatedAt: row.UpdatedAt,
 	}
 	if row.ParentID.Valid {
@@ -214,14 +267,17 @@ func (s *Store) Get(ctx context.Context, orgID string) (tenancy.Tenant, error) {
 	return tenant(row, hosts), nil
 }
 
-// SubtreeIDs returns the org, when it is a tenant here, and every tenant below it, a
-// parent before its children. It fits tenancy.Subtree.
+// SubtreeIDs returns the org, when it is a tenant here, and every tenant below it, in
+// no order. A tenant is below the parent it was put with, and so below what that
+// parent is below: one whose parent has not arrived is not yet below the orgs further
+// up. A tenant that is being purged, or is purged, is left out. It fits
+// tenancy.Subtree.
 func (s *Store) SubtreeIDs(ctx context.Context, orgID string) ([]string, error) {
-	label, err := tenancy.OrgLabel(orgID)
+	org, err := uuid.Parse(orgID)
 	if err != nil {
 		return nil, nil // no org, nothing below it
 	}
-	rows, err := s.q.ListSubtreeOrgIDs(ctx, label)
+	rows, err := s.q.ListSubtreeOrgIDs(ctx, org)
 	if err != nil {
 		return nil, fmt.Errorf("tenants: subtree of %s: %w", orgID, err)
 	}
@@ -232,15 +288,16 @@ func (s *Store) SubtreeIDs(ctx context.Context, orgID string) ([]string, error) 
 	return ids, nil
 }
 
-// InSubtree reports whether target is a tenant that is org, or below it. It fits
-// middleware.ScopeChecker.
+// InSubtree reports whether target is a tenant that is org, or below it, as SubtreeIDs
+// has it. It fits middleware.ScopeChecker.
 func (s *Store) InSubtree(ctx context.Context, org, target string) (bool, error) {
-	label, err := tenancy.OrgLabel(org)
-	id, err2 := uuid.Parse(target)
-	if err != nil || err2 != nil {
+	orgID, err := uuid.Parse(org)
+	// A target in another form than the stored one is no tenant: the caller goes on
+	// with the id as it was written, and that equals no stored id.
+	if canonical, err2 := tenancy.CanonicalOrgID(target); err != nil || err2 != nil || canonical != target {
 		return false, nil
 	}
-	in, err := s.q.TenantInSubtree(ctx, db.TenantInSubtreeParams{Target: id, Label: label})
+	in, err := s.q.TenantInSubtree(ctx, db.TenantInSubtreeParams{Target: uuid.MustParse(target), Org: orgID})
 	if err != nil {
 		return false, fmt.Errorf("tenants: is %s below %s: %w", target, org, err)
 	}

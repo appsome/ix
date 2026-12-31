@@ -8,8 +8,8 @@ SELECT pg_advisory_xact_lock(hashtextextended(sqlc.arg('org_id')::text, 0));
 
 -- name: InsertTenant :one
 INSERT INTO tenants (org_id, parent_id, path, slug, org_key, parties,
-                     entitlements, entitlements_version, config, config_version)
-VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
+                     entitlements, entitlements_version, config, config_version, version)
+VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
 RETURNING *;
 
 -- name: GetTenant :one
@@ -22,7 +22,7 @@ SELECT * FROM tenants WHERE org_id = $1 FOR UPDATE;
 UPDATE tenants
 SET parent_id = $2, path = $3, parties = $4,
     entitlements = $5, entitlements_version = $6, config = $7, config_version = $8,
-    updated_at = now()
+    version = $9, updated_at = now()
 WHERE org_id = $1
 RETURNING *;
 
@@ -35,17 +35,31 @@ DELETE FROM tenant_hostnames WHERE org_id = $1;
 -- name: InsertTenantHostname :exec
 INSERT INTO tenant_hostnames (hostname, org_id) VALUES ($1, $2);
 
--- The tenants whose path has the label: the org itself when it is a tenant here, and
--- every tenant below it. A label is 32 hex digits and a path has only labels and
--- dots, so the label cannot match across two of them.
--- shortcut: reads every tenant, fine for some thousands; with more, find the path of
--- the org and use an index with text_pattern_ops for path LIKE prefix || '.%'.
--- name: ListSubtreeOrgIDs :many
-SELECT org_id FROM tenants WHERE strpos(path, sqlc.arg('label')::text) > 0 ORDER BY path;
+-- The tree is the parent of each tenant, and not its path: when a tenant moves, those
+-- below it move with it at once. UNION, and not UNION ALL, ends a walk in a circle.
+-- A tenant that is being purged, or is purged, is not one that a caller can reach;
+-- those below it are.
 
+-- The org itself when it is a tenant here, and every tenant below it.
+-- name: ListSubtreeOrgIDs :many
+WITH RECURSIVE sub AS (
+    SELECT t.org_id, t.status FROM tenants t
+    WHERE t.org_id = sqlc.arg('org')::uuid OR t.parent_id = sqlc.arg('org')::uuid
+  UNION
+    SELECT t.org_id, t.status FROM tenants t JOIN sub ON t.parent_id = sub.org_id
+)
+SELECT org_id FROM sub WHERE status NOT IN ('purging', 'purged');
+
+-- Whether the walk from the target to its root meets the org.
 -- name: TenantInSubtree :one
+WITH RECURSIVE up AS (
+    SELECT t.org_id, t.parent_id FROM tenants t
+    WHERE t.org_id = sqlc.arg('target')::uuid AND t.status NOT IN ('purging', 'purged')
+  UNION
+    SELECT t.org_id, t.parent_id FROM tenants t JOIN up ON t.org_id = up.parent_id
+)
 SELECT EXISTS (
-    SELECT 1 FROM tenants WHERE org_id = sqlc.arg('target') AND strpos(path, sqlc.arg('label')::text) > 0
+    SELECT 1 FROM up WHERE org_id = sqlc.arg('org')::uuid OR parent_id = sqlc.arg('org')::uuid
 );
 
 -- name: ListTenantParents :many

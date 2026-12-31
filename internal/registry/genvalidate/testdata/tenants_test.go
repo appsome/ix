@@ -11,10 +11,12 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	_ "github.com/lib/pq"
 
 	"github.com/appsome/ix/runtime/auth"
+	"github.com/appsome/ix/runtime/authz"
 	"github.com/appsome/ix/runtime/tenancy"
 
 	"example.com/acme/widgets/internal/datastore/pkg/db"
@@ -109,19 +111,31 @@ func get(t *testing.T, s *Store, org string) tenancy.Tenant {
 	return got
 }
 
+// below is SubtreeIDs, in the order of the ids.
+func below(t *testing.T, s *Store, org string) []string {
+	t.Helper()
+	got, err := s.SubtreeIDs(ctx, org)
+	if err != nil {
+		t.Fatal(err)
+	}
+	slices.Sort(got)
+	return got
+}
+
 func TestTheTree(t *testing.T) {
 	s := open(t)
 	tree(t, s)
 	for org, want := range map[string][]string{a: {a, b, c, d}, c: {c, d}, d: {d}, x: {x}, z: nil, "no id": nil} {
-		got, err := s.SubtreeIDs(ctx, org)
-		if err != nil || !slices.Equal(got, want) {
-			t.Errorf("below %s: %v (%v), want %v", org, got, err, want)
+		if got := below(t, s, org); !slices.Equal(got, want) {
+			t.Errorf("below %s: %v, want %v", org, got, want)
 		}
 	}
 	for _, q := range []struct {
 		org, target string
 		want        bool
-	}{{a, a, true}, {a, d, true}, {c, d, true}, {c, a, false}, {c, b, false}, {a, x, false}, {d, c, false}, {a, z, false}, {z, z, false}, {a, "no id", false}} {
+	}{{a, a, true}, {a, d, true}, {c, d, true}, {c, a, false}, {c, b, false}, {a, x, false}, {d, c, false}, {a, z, false}, {z, z, false}, {a, "no id", false},
+		// Only an id in the stored form is a tenant: a caller goes on with it as written.
+		{a, strings.ToUpper(d), false}, {a, strings.ReplaceAll(d, "-", ""), false}, {strings.ToUpper(a), d, true}} {
 		if got, err := s.InSubtree(ctx, q.org, q.target); got != q.want || err != nil {
 			t.Errorf("%s below %s: %v (%v)", q.target, q.org, got, err)
 		}
@@ -134,21 +148,97 @@ func TestTheTree(t *testing.T) {
 	// A child can arrive without its parent, and is still below it.
 	const orphan = "0193b2c4-1f2e-7c3d-8a4b-0000000000aa"
 	put(t, s, "orphan", z, orphan)
-	if got, _ := s.SubtreeIDs(ctx, z); !slices.Equal(got, []string{orphan}) {
+	if got := below(t, s, z); !slices.Equal(got, []string{orphan}) {
 		t.Errorf("below an org that is no tenant here: %v", got)
 	}
+	if in, err := s.InSubtree(ctx, z, orphan); !in || err != nil {
+		t.Errorf("the orphan below its parent: %v (%v)", in, err)
+	}
 
-	// A tenant that moves takes its new place. Those below it keep their path until the
-	// platform puts them too.
+	// A tenant that moves takes those below it along at once: the tree is the parent of
+	// each tenant. d keeps its path until the platform puts it too, and that changes
+	// nothing for who sees d.
 	put(t, s, "org-c", x, c)
 	if got := get(t, s, c); got.ParentID != x || !strings.HasPrefix(got.Path, get(t, s, x).Path+".") {
 		t.Errorf("after the move: %+v", got)
 	}
-	if got, _ := s.SubtreeIDs(ctx, x); !slices.Equal(got, []string{x, c}) {
+	if got := get(t, s, d); !strings.HasPrefix(got.Path, get(t, s, a).Path+".") {
+		t.Errorf("the path of d was rewritten: %s", got.Path)
+	}
+	if got := below(t, s, x); !slices.Equal(got, []string{c, d, x}) {
 		t.Errorf("below x: %v", got)
 	}
-	if got, _ := s.SubtreeIDs(ctx, a); !slices.Equal(got, []string{a, b, d}) {
+	if got := below(t, s, a); !slices.Equal(got, []string{a, b}) {
 		t.Errorf("below a: %v", got)
+	}
+	// The tree of authz, filled from the same tenants, says the same for every pair.
+	var roles authz.Tree
+	if parents, err = s.Parents(ctx); err != nil || roles.Replace(parents) != nil {
+		t.Fatalf("parents: %v (%v)", parents, err)
+	}
+	for _, org := range []string{a, b, c, d, x} {
+		for _, target := range []string{a, b, c, d, x} {
+			if got, err := s.InSubtree(ctx, org, target); got != roles.IsAncestorOrSelf(org, target) || err != nil {
+				t.Errorf("%s below %s: %v (%v), and the tree of authz says %v", target, org, got, err, !got)
+			}
+		}
+	}
+
+	// A tenant whose parent has not arrived is not below the orgs further up, until
+	// the parent says where it is.
+	const middle, late = "0193b2c4-1f2e-7c3d-8a4b-0000000000a1", "0193b2c4-1f2e-7c3d-8a4b-0000000000a2"
+	put(t, s, "late", a, middle, late)
+	if got := below(t, s, a); !slices.Equal(got, []string{a, b}) {
+		t.Errorf("below a, before the parent of the late one: %v", got)
+	}
+	if in, _ := s.InSubtree(ctx, a, late); in {
+		t.Error("the late one is below a before its parent arrived")
+	}
+	put(t, s, "middle", a, middle)
+	if got := below(t, s, a); !slices.Equal(got, []string{a, b, middle, late}) {
+		t.Errorf("below a, after it: %v", got)
+	}
+
+	// A tenant that is being purged, or is purged, is not one a caller can reach. Those
+	// below it are.
+	for _, status := range []tenancy.Status{tenancy.StatusPurging, tenancy.StatusPurged} {
+		if _, err := s.db.Exec("UPDATE tenants SET status = $1 WHERE org_id = $2", string(status), middle); err != nil {
+			t.Fatal(err)
+		}
+		if got := below(t, s, a); !slices.Equal(got, []string{a, b, late}) {
+			t.Errorf("below a, with a %s tenant: %v", status, got)
+		}
+		if got := below(t, s, middle); !slices.Equal(got, []string{late}) {
+			t.Errorf("below the %s tenant: %v", status, got)
+		}
+		for target, want := range map[string]bool{middle: false, late: true} {
+			if in, err := s.InSubtree(ctx, a, target); in != want || err != nil {
+				t.Errorf("%s below a, with a %s tenant: %v (%v)", target, status, in, err)
+			}
+		}
+	}
+}
+
+// Two tenants that each have the other as their parent, as between two puts that turn
+// a tree over: the walks end.
+func TestACircleOfParentsEnds(t *testing.T) {
+	s := open(t)
+	put(t, s, "org-a", b, a)
+	put(t, s, "org-b", a, b)
+	put(t, s, "org-x", x)
+	soon, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	got, err := s.SubtreeIDs(soon, a)
+	if slices.Sort(got); err != nil || !slices.Equal(got, []string{a, b}) {
+		t.Errorf("below a: %v (%v)", got, err)
+	}
+	for target, want := range map[string]bool{b: true, x: false} {
+		if in, err := s.InSubtree(soon, a, target); in != want || err != nil {
+			t.Errorf("%s below a: %v (%v)", target, in, err)
+		}
+	}
+	if in, err := s.InSubtree(soon, x, a); in || err != nil {
+		t.Errorf("a below x: %v (%v)", in, err)
 	}
 }
 
@@ -206,6 +296,21 @@ func TestThePutRules(t *testing.T) {
 		t.Errorf("the documents: %s %s", got.Entitlements, got.Config)
 	}
 
+	// A version without its document is the version of nothing: it does not keep a
+	// later document out.
+	early, in2 := doc("early", z)
+	in2.EntitlementsVersion, in2.ConfigVersion = 7, 7
+	if res, err := s.Put(ctx, early, in2); err != nil || res.Tenant.EntitlementsVersion != 0 || res.Tenant.ConfigVersion != 0 {
+		t.Errorf("versions without documents: %+v (%v)", res.Tenant, err)
+	}
+	in2.Entitlements, in2.EntitlementsVersion = []byte(`{"version":5}`), 5
+	if res, err := s.Put(ctx, early, in2); err != nil || !res.EntitlementsApplied || res.Tenant.EntitlementsVersion != 5 {
+		t.Errorf("the first entitlements: %+v (%v)", res, err)
+	}
+	if _, err := s.db.Exec("DELETE FROM tenants WHERE org_id = $1", early); err != nil {
+		t.Fatal(err)
+	}
+
 	// What a refused put would change stays.
 	before := get(t, s, a)
 	put(t, s, "org-x", x)
@@ -239,6 +344,11 @@ func TestThePutRules(t *testing.T) {
 	})
 	refused("parties that are no array", tenancy.ErrInvalid, z, func(in *PutInput) { in.Parties = []byte(`{}`) })
 	refused("a config that is no object", tenancy.ErrInvalid, z, func(in *PutInput) { in.Config = []byte(`[]`) })
+	refused("a URL as a hostname", tenancy.ErrInvalid, z, func(in *PutInput) { in.Hostnames = []string{"https://z.example"} })
+	// jsonb cannot store the character U+0000: that is a bad document, and no failure.
+	refused("a NUL in the parties", tenancy.ErrInvalid, z, func(in *PutInput) { in.Parties = []byte(`[{"name":"a\u0000b"}]`) })
+	refused("a NUL in a name of the config", tenancy.ErrInvalid, z, func(in *PutInput) { in.Config = []byte(`{"a\u0000":1}`) })
+	refused("a NUL in the entitlements", tenancy.ErrInvalid, z, func(in *PutInput) { in.Entitlements = []byte(`{"features":{"x":["\u0000"]}}`) })
 	if _, err := s.Put(ctx, "no id", in); !errors.Is(err, tenancy.ErrInvalid) {
 		t.Errorf("an org id that is no UUID: %v", err)
 	}
@@ -268,6 +378,82 @@ func TestThePutRules(t *testing.T) {
 	}
 	if res, err := s.Put(ctx, org, in); err != nil || res.Tenant.Status != tenancy.StatusSuspended {
 		t.Errorf("a put of a suspended tenant: %+v (%v)", res.Tenant, err)
+	}
+}
+
+// An older document that comes late, as a retry or from a slower sender, does not undo
+// the one that came after it.
+func TestAnOlderDocumentChangesNothing(t *testing.T) {
+	s := open(t)
+	put(t, s, "org-a", a)
+	put(t, s, "org-x", x)
+	version := func(n int64, host string, orgs ...string) PutResult {
+		t.Helper()
+		org, in := doc("org-c", orgs...)
+		in.Version, in.Hostnames = n, []string{host}
+		in.Entitlements, in.EntitlementsVersion = []byte(fmt.Sprintf(`{"version":%d}`, n)), n
+		res, err := s.Put(ctx, org, in)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return res
+	}
+	if res := version(1, "old.example", a, c); !res.Created || res.Stale || res.Tenant.Version != 1 {
+		t.Errorf("the first document: %+v", res)
+	}
+	if res := version(2, "new.example", x, c); res.Stale || res.Tenant.Version != 2 || res.Tenant.ParentID != x {
+		t.Errorf("the second document: %+v", res)
+	}
+	moved := get(t, s, c)
+	late := version(1, "old.example", a, c)
+	if !late.Stale || late.Created || late.EntitlementsApplied || fmt.Sprintf("%+v", late.Tenant) != fmt.Sprintf("%+v", moved) {
+		t.Errorf("the first document again: %+v, stored was %+v", late, moved)
+	}
+	if got := get(t, s, c); fmt.Sprintf("%+v", got) != fmt.Sprintf("%+v", moved) {
+		t.Errorf("the first document again changed the tenant: %+v", got)
+	}
+	if got := below(t, s, a); !slices.Equal(got, []string{a}) {
+		t.Errorf("below a: %v", got)
+	}
+	// The same version again replaces, as a retry of the newest document does.
+	if res := version(2, "newer.example", x, c); res.Stale || !slices.Equal(res.Tenant.Hostnames, []string{"newer.example"}) {
+		t.Errorf("the second document again: %+v", res)
+	}
+	// A document without a version is older than one with.
+	if res := version(0, "none.example", a, c); !res.Stale {
+		t.Errorf("a document without a version: %+v", res)
+	}
+}
+
+// Two tenants that each ask for a hostname of the other: both are told of a conflict,
+// whether the puts run one after the other or wait for each other in the database.
+func TestTwoTenantsSwapHostnames(t *testing.T) {
+	s := open(t)
+	host := map[string]string{a: "one.example", x: "two.example"}
+	for org, h := range host {
+		_, in := doc("org-"+org[len(org)-2:], org)
+		in.Hostnames = []string{h}
+		if _, err := s.Put(ctx, org, in); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for range 3 {
+		var both sync.WaitGroup
+		for org, other := range map[string]string{a: x, x: a} {
+			both.Go(func() {
+				_, in := doc("org-"+org[len(org)-2:], org)
+				in.Hostnames = []string{host[other]}
+				if _, err := s.Put(ctx, org, in); !errors.Is(err, tenancy.ErrConflict) {
+					t.Errorf("a put that asks for the hostname of %s: %v", other, err)
+				}
+			})
+		}
+		both.Wait()
+	}
+	for org, h := range host {
+		if got := get(t, s, org); !slices.Equal(got.Hostnames, []string{h}) {
+			t.Errorf("%s has %v", org, got.Hostnames)
+		}
 	}
 }
 

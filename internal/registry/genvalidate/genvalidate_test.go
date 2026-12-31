@@ -84,6 +84,12 @@ func assembleProject(t *testing.T) *assembled {
 	} {
 		runIX(t, ix, root, "add", block)
 	}
+	// --tenant on an entity that exists changes nothing: that is an error, and not OK.
+	refused = exec.Command(ix, "add", "entity", "--name", "product", "--tenant")
+	refused.Dir = root
+	if out, err := refused.CombinedOutput(); err == nil || !strings.Contains(string(out), "did not change the files that exist (internal/datastore/queries/product.sql") {
+		t.Fatalf("--tenant on an entity that exists: %v\n%s", err, out)
+	}
 	runIX(t, ix, root, "add", "entity", "--name", "gadget", "--tenant")
 	appendTable(t, root, "CREATE TABLE gadgets (\n    id     bigserial PRIMARY KEY,\n    org_id uuid NOT NULL REFERENCES tenants (org_id),\n    name   text NOT NULL\n);\nCREATE INDEX gadgets_org_id ON gadgets (org_id, id);\n")
 	return &assembled{ix: ix, root: root, moduleRoot: moduleRoot}
