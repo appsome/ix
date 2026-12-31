@@ -27,6 +27,10 @@ spec:
           ports:
             - name: http
               containerPort: {{ .Values.service.port }}
+            {{- if .Values.controlPlane.enabled }}
+            - name: control
+              containerPort: {{ .Values.controlPlane.port }}
+            {{- end }}
           {{- if .Values.dbSecret }}
           envFrom:
             - secretRef:
@@ -40,6 +44,10 @@ spec:
             {{- if .Values.natsCredsSecret }}
             - name: NATS_CREDS
               value: /etc/nats/user.creds
+            {{- end }}
+            {{- if .Values.controlPlane.enabled }}
+            - name: CONTROL_ADDR
+              value: ":{{ .Values.controlPlane.port }}"
             {{- end }}
           {{- if .Values.natsCredsSecret }}
           volumeMounts:

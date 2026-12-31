@@ -81,7 +81,7 @@ ix/
 │   ├── middleware/             #   chi auth/authz/audit middleware
 │   ├── natsx/                  #   NATS connection + natstest, a server for tests
 │   ├── events/                 #   domain events: envelope, outbox relay, durable consumers
-│   ├── tenancy/                #   tenants of a platform: rules of a tenant, orgs a request may see
+│   ├── tenancy/                #   tenants of a platform: rules of a tenant, orgs a request may see, control plane
 │   ├── pubsub/                 #   in-proc broker + Postgres NOTIFY, Redis and NATS drivers
 │   ├── metric/                 #   Prometheus helpers + error registry
 │   └── util/                   #   env, sql null helpers, parse, rand, password
@@ -278,12 +278,12 @@ block's `runtime.version` advances.
 | `metrics` | runtime-glue | Prometheus endpoint + error registry; logic in `runtime/metric`. |
 | `jobs` | runtime-glue | Background task queue on Redis (Asynq) or NATS JetStream + worker binary; logic in `runtime/jobs`. |
 | `outbox` | runtime-glue | Domain events written in the caller's transaction, relayed to NATS JetStream in order, consumed once; logic in `runtime/events`. |
-| `tenancy` | runtime-glue | Tenants pushed by a platform, the tree of orgs, and the orgs a request may see; logic in `runtime/tenancy`. |
+| `tenancy` | runtime-glue | Tenants pushed by a platform, the tree of orgs, the orgs a request may see, and the control plane that the platform manages them with, on a port of its own; logic in `runtime/tenancy`. |
 | `jobs-admin` | frontend | Optional dashboard to monitor/manage background jobs. |
 | `admin-cli` | infra | user/role/policy management CLI. |
 | `docker` | infra | multi-service Dockerfiles + air hot-reload. |
 | `compose` | infra | docker-compose: postgres(+postgis), redis, optional nats, services, migrations. |
-| `helm` | infra | Helm chart: api Deployment/Service/Ingress/HPA + migrations hook + optional jobs-worker Deployment. |
+| `helm` | infra | Helm chart: api Deployment/Service/Ingress/HPA + migrations hook + optional jobs-worker Deployment + optional control-plane Service and NetworkPolicy. |
 | `ci-github` | infra | GitHub Actions: lint/test/build. |
 | `ci-gitlab` | infra | GitLab CI: lint/test/build + pre-commit. |
 | `admin-svelte` | frontend | SvelteKit + shadcn-svelte + Houdini admin shell with generated CRUD. |

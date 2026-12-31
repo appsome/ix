@@ -81,6 +81,28 @@ func TestValidate_Helm(t *testing.T) {
 	if strings.Contains(out, "nats") {
 		t.Errorf("the chart mentions NATS without natsCredsSecret:\n%s", out)
 	}
+	if strings.Contains(out, "control") || strings.Contains(out, "NetworkPolicy") {
+		t.Errorf("the chart has the control plane without controlPlane.enabled:\n%s", out)
+	}
+	// The control plane: its port on the api, a Service of its own, and a policy that
+	// lets everybody reach the api and nobody the control plane until someone is named.
+	out, err = runTool(p.root, "helm", "template", chart, "--set", "controlPlane.enabled=true")
+	if err != nil {
+		t.Errorf("helm template failed to render with controlPlane.enabled:\n%s", out)
+	}
+	for _, want := range []string{"name: control\n", "containerPort: 9412", `value: ":9412"`, "kind: NetworkPolicy", "- port: http"} {
+		if !strings.Contains(out, want) {
+			t.Errorf("%q is missing with controlPlane.enabled:\n%s", want, out)
+		}
+	}
+	if strings.Contains(out, "- port: control") {
+		t.Errorf("the control plane is open without controlPlane.allowFrom:\n%s", out)
+	}
+	out, err = runTool(p.root, "helm", "template", chart, "--set", "controlPlane.enabled=true",
+		"--set", "controlPlane.allowFrom[0].podSelector.matchLabels.app=console")
+	if err != nil || !strings.Contains(out, "- port: control") || !strings.Contains(out, "app: console") {
+		t.Errorf("controlPlane.allowFrom does not open the control plane: %v\n%s", err, out)
+	}
 	out, err = runTool(p.root, "helm", "template", chart, "--set", "natsCredsSecret=my-user,worker.enabled=true")
 	if err != nil {
 		t.Errorf("helm template failed to render with natsCredsSecret:\n%s", out)
@@ -235,16 +257,17 @@ func TestValidate_GenerateAndBuild(t *testing.T) {
 
 	// 5. the vendored code does what the READMEs of its blocks say.
 	for path, src := range map[string]string{
-		"internal/authz/tree_test.go":       authzTreeTest,
-		"internal/auth/optional_test.go":    optionalAuthTest,
-		"internal/api/server/login_test.go": loginTest,
-		"cmd/admin-cli/role_test.go":        adminRoleTest,
-		"internal/pubsub/broker_test.go":    pubsubTest,
-		"internal/jobs/backend_test.go":     jobsTest,
-		"internal/jobsadmin/api_test.go":    jobsAdminTest,
-		"internal/api/server/jobs_test.go":  jobsClosedTest,
-		"internal/outbox/outbox_test.go":    testdataFile(t, "outbox_test.go"),
-		"internal/tenants/tenants_test.go":  testdataFile(t, "tenants_test.go"),
+		"internal/authz/tree_test.go":           authzTreeTest,
+		"internal/auth/optional_test.go":        optionalAuthTest,
+		"internal/api/server/login_test.go":     loginTest,
+		"cmd/admin-cli/role_test.go":            adminRoleTest,
+		"internal/pubsub/broker_test.go":        pubsubTest,
+		"internal/jobs/backend_test.go":         jobsTest,
+		"internal/jobsadmin/api_test.go":        jobsAdminTest,
+		"internal/api/server/jobs_test.go":      jobsClosedTest,
+		"internal/outbox/outbox_test.go":        testdataFile(t, "outbox_test.go"),
+		"internal/tenants/tenants_test.go":      testdataFile(t, "tenants_test.go"),
+		"internal/tenants/controlplane_test.go": testdataFile(t, "controlplane_test.go"),
 	} {
 		if err := os.WriteFile(filepath.Join(p.root, path), []byte(src), 0o644); err != nil {
 			t.Fatal(err)
@@ -264,6 +287,9 @@ func TestValidate_GenerateAndBuild(t *testing.T) {
 //
 // tenants_test.go: the rules of a put, the tree, and an entity made with --tenant that
 // shows a request the rows of its orgs and no others.
+//
+// controlplane_test.go: the control plane over the store, as the platform calls it,
+// and its listener.
 func testdataFile(t *testing.T, name string) string {
 	src, err := os.ReadFile(filepath.Join("testdata", name))
 	if err != nil {

@@ -1,0 +1,25 @@
+package tenants
+
+import (
+	"runtime/debug"
+
+	"github.com/appsome/ix/runtime/tenancy/controlplane"
+)
+
+// Manifest is what {{.Module}} tells the platform about itself. This file is yours:
+// name the resources, the permissions, the events and the meters as the service gets
+// them, and give the JSON Schema of the tenant config when it has settings.
+func Manifest(product string) controlplane.Manifest {
+	m := controlplane.Manifest{
+		Product: product,
+		Service: "{{.App}}",
+		Version: "dev",
+		// Resources:   []string{"invoice"},
+		// Permissions: []string{product + ".invoice.read", product + ".invoice.write"},
+		// Events:      []string{product + ".invoice.paid"},
+	}
+	if info, ok := debug.ReadBuildInfo(); ok && info.Main.Version != "" && info.Main.Version != "(devel)" {
+		m.Version = info.Main.Version
+	}
+	return m
+}

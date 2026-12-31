@@ -71,19 +71,19 @@ func open(t *testing.T) *Store {
 }
 
 // doc is the document of the last of orgs, which are its ancestors from the root.
-func doc(slug string, orgs ...string) (string, PutInput) {
+func doc(slug string, orgs ...string) (string, tenancy.PutInput) {
 	labels := make([]string, len(orgs))
 	for i, org := range orgs {
 		labels[i], _ = tenancy.OrgLabel(org)
 	}
-	in := PutInput{Path: strings.Join(labels, "."), Slug: slug}
+	in := tenancy.PutInput{Path: strings.Join(labels, "."), Slug: slug}
 	if len(orgs) > 1 {
 		in.ParentID = orgs[len(orgs)-2]
 	}
 	return orgs[len(orgs)-1], in
 }
 
-func put(t *testing.T, s *Store, slug string, orgs ...string) PutResult {
+func put(t *testing.T, s *Store, slug string, orgs ...string) tenancy.PutResult {
 	t.Helper()
 	org, in := doc(slug, orgs...)
 	res, err := s.Put(ctx, org, in)
@@ -314,7 +314,7 @@ func TestThePutRules(t *testing.T) {
 	// What a refused put would change stays.
 	before := get(t, s, a)
 	put(t, s, "org-x", x)
-	refused := func(what string, want error, org string, change func(*PutInput)) {
+	refused := func(what string, want error, org string, change func(*tenancy.PutInput)) {
 		t.Helper()
 		_, bad := doc("org-a", a)
 		bad.OrgKey, bad.Hostnames = "acme1", []string{"new.example"}
@@ -329,26 +329,26 @@ func TestThePutRules(t *testing.T) {
 			t.Errorf("%s changed the tenant: %+v", what, after)
 		}
 	}
-	refused("another slug", tenancy.ErrImmutable, a, func(in *PutInput) { in.Slug = "renamed" })
-	refused("another org key", tenancy.ErrImmutable, a, func(in *PutInput) { in.OrgKey = "other1" })
-	refused("no org key", tenancy.ErrImmutable, a, func(in *PutInput) { in.OrgKey = "" })
-	refused("the slug of another tenant", tenancy.ErrConflict, z, func(in *PutInput) { in.Slug = "org-a" })
-	refused("the org key of another tenant", tenancy.ErrConflict, z, func(in *PutInput) { in.OrgKey = "acme1" })
-	refused("the hostname of another tenant", tenancy.ErrConflict, z, func(in *PutInput) { in.Hostnames = []string{"A.example"} })
-	refused("a bad slug", tenancy.ErrInvalid, z, func(in *PutInput) { in.Slug = "No" })
-	refused("a path of another org", tenancy.ErrInvalid, z, func(in *PutInput) { in.Path = before.Path })
-	refused("too many hostnames", tenancy.ErrInvalid, z, func(in *PutInput) {
+	refused("another slug", tenancy.ErrImmutable, a, func(in *tenancy.PutInput) { in.Slug = "renamed" })
+	refused("another org key", tenancy.ErrImmutable, a, func(in *tenancy.PutInput) { in.OrgKey = "other1" })
+	refused("no org key", tenancy.ErrImmutable, a, func(in *tenancy.PutInput) { in.OrgKey = "" })
+	refused("the slug of another tenant", tenancy.ErrConflict, z, func(in *tenancy.PutInput) { in.Slug = "org-a" })
+	refused("the org key of another tenant", tenancy.ErrConflict, z, func(in *tenancy.PutInput) { in.OrgKey = "acme1" })
+	refused("the hostname of another tenant", tenancy.ErrConflict, z, func(in *tenancy.PutInput) { in.Hostnames = []string{"A.example"} })
+	refused("a bad slug", tenancy.ErrInvalid, z, func(in *tenancy.PutInput) { in.Slug = "No" })
+	refused("a path of another org", tenancy.ErrInvalid, z, func(in *tenancy.PutInput) { in.Path = before.Path })
+	refused("too many hostnames", tenancy.ErrInvalid, z, func(in *tenancy.PutInput) {
 		for i := range tenancy.MaxHostnames + 1 {
 			in.Hostnames = append(in.Hostnames, fmt.Sprintf("h%d.example", i))
 		}
 	})
-	refused("parties that are no array", tenancy.ErrInvalid, z, func(in *PutInput) { in.Parties = []byte(`{}`) })
-	refused("a config that is no object", tenancy.ErrInvalid, z, func(in *PutInput) { in.Config = []byte(`[]`) })
-	refused("a URL as a hostname", tenancy.ErrInvalid, z, func(in *PutInput) { in.Hostnames = []string{"https://z.example"} })
+	refused("parties that are no array", tenancy.ErrInvalid, z, func(in *tenancy.PutInput) { in.Parties = []byte(`{}`) })
+	refused("a config that is no object", tenancy.ErrInvalid, z, func(in *tenancy.PutInput) { in.Config = []byte(`[]`) })
+	refused("a URL as a hostname", tenancy.ErrInvalid, z, func(in *tenancy.PutInput) { in.Hostnames = []string{"https://z.example"} })
 	// jsonb cannot store the character U+0000: that is a bad document, and no failure.
-	refused("a NUL in the parties", tenancy.ErrInvalid, z, func(in *PutInput) { in.Parties = []byte(`[{"name":"a\u0000b"}]`) })
-	refused("a NUL in a name of the config", tenancy.ErrInvalid, z, func(in *PutInput) { in.Config = []byte(`{"a\u0000":1}`) })
-	refused("a NUL in the entitlements", tenancy.ErrInvalid, z, func(in *PutInput) { in.Entitlements = []byte(`{"features":{"x":["\u0000"]}}`) })
+	refused("a NUL in the parties", tenancy.ErrInvalid, z, func(in *tenancy.PutInput) { in.Parties = []byte(`[{"name":"a\u0000b"}]`) })
+	refused("a NUL in a name of the config", tenancy.ErrInvalid, z, func(in *tenancy.PutInput) { in.Config = []byte(`{"a\u0000":1}`) })
+	refused("a NUL in the entitlements", tenancy.ErrInvalid, z, func(in *tenancy.PutInput) { in.Entitlements = []byte(`{"features":{"x":["\u0000"]}}`) })
 	if _, err := s.Put(ctx, "no id", in); !errors.Is(err, tenancy.ErrInvalid) {
 		t.Errorf("an org id that is no UUID: %v", err)
 	}
@@ -387,7 +387,7 @@ func TestAnOlderDocumentChangesNothing(t *testing.T) {
 	s := open(t)
 	put(t, s, "org-a", a)
 	put(t, s, "org-x", x)
-	version := func(n int64, host string, orgs ...string) PutResult {
+	version := func(n int64, host string, orgs ...string) tenancy.PutResult {
 		t.Helper()
 		org, in := doc("org-c", orgs...)
 		in.Version, in.Hostnames = n, []string{host}

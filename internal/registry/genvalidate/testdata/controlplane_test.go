@@ -1,0 +1,260 @@
+package tenants
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/appsome/ix/runtime/auth/authtest"
+	"github.com/appsome/ix/runtime/tenancy"
+	"github.com/appsome/ix/runtime/tenancy/controlplane"
+)
+
+// platform calls the control plane over the store, as the platform does.
+type platform struct {
+	t       *testing.T
+	handler http.Handler
+	token   string
+}
+
+func newPlatform(t *testing.T, s *Store) *platform {
+	t.Helper()
+	issuer := authtest.NewPlatform(t, "https://platform.test")
+	h, err := controlplane.New(controlplane.Options{
+		Verifier: issuer.Verifier(t, "widgets"), Manifest: Manifest("widgets"), Tenants: s,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return &platform{t, h, issuer.ServiceToken(t, "widgets", "console", "widgets.tenant.manage")}
+}
+
+// call returns the status, the body as a document, and the ETag.
+func (p *platform) call(method, path, body string) (int, map[string]any, string) {
+	p.t.Helper()
+	req := httptest.NewRequest(method, controlplane.BasePath+path, strings.NewReader(body))
+	req.Header.Set("Authorization", "Bearer "+p.token)
+	rec := httptest.NewRecorder()
+	p.handler.ServeHTTP(rec, req)
+	var doc map[string]any
+	if rec.Body.Len() > 0 {
+		if err := json.Unmarshal(rec.Body.Bytes(), &doc); err != nil {
+			p.t.Fatalf("%s %s: %q: %v", method, path, rec.Body, err)
+		}
+	}
+	return rec.Code, doc, rec.Header().Get("ETag")
+}
+
+func (p *platform) want(method, path, body string, status int, key, value string) map[string]any {
+	p.t.Helper()
+	got, doc, _ := p.call(method, path, body)
+	if got != status || key != "" && doc[key] != value {
+		p.t.Fatalf("%s %s: got %d %v, want %d with %s=%s", method, path, got, doc, status, key, value)
+	}
+	return doc
+}
+
+func body(slug, more string, orgs ...string) string {
+	_, in := doc(slug, orgs...)
+	b := `{"path": "` + in.Path + `", "slug": "` + slug + `"`
+	if in.ParentID != "" {
+		b += `, "parent_id": "` + in.ParentID + `"`
+	}
+	return b + more + `}`
+}
+
+func TestThePlatformProvisionsATenant(t *testing.T) {
+	s := open(t)
+	p := newPlatform(t, s)
+
+	state := p.want("PUT", "/tenants/"+a, body("org-a", `, "hostnames": ["A.example.com:443"], "entitlements": {"version": 2, "features": {"x": true}}`, a), 200, "status", "active")
+	if state["org_id"] != a || state["entitlements_version"] != float64(2) || state["config_version"] != float64(0) {
+		t.Fatalf("state %v", state)
+	}
+	if got := get(t, s, a); len(got.Hostnames) != 1 || got.Hostnames[0] != "a.example.com" {
+		t.Fatalf("hostnames %v", got.Hostnames)
+	}
+	// The same document again is no error, and a child may come with its parent there.
+	p.want("PUT", "/tenants/"+a, body("org-a", "", a), 200, "status", "active")
+	p.want("PUT", "/tenants/"+b, body("org-b", "", a, b), 200, "status", "active")
+
+	// What the store refuses, in the words of the spec.
+	p.want("PUT", "/tenants/"+a, body("other", "", a), 409, "error", "immutable_field")
+	p.want("PUT", "/tenants/"+x, body("org-a", "", x), 409, "error", "conflict")
+	p.want("PUT", "/tenants/"+x, body("org-x", `, "hostnames": ["a.example.com"]`, x), 200, "status", "active") // a has none now
+	p.want("PUT", "/tenants/"+c, body("org-c", `, "hostnames": ["a.example.com"]`, a, c), 409, "error", "conflict")
+	p.want("PUT", "/tenants/"+c, body("org-c", "", a, b), 400, "field", "path")
+	p.want("PUT", "/tenants/"+c, body("C", "", a, c), 400, "field", "slug")
+	p.want("PUT", "/tenants/"+c, body("org-c", `, "parties": [{"name": "a\u0000b"}]`, a, c), 400, "field", "parties")
+	if _, err := s.Get(ctx, c); !errors.Is(err, tenancy.ErrNotFound) {
+		t.Fatalf("a refused document made a tenant: %v", err)
+	}
+}
+
+// A document that arrives late, as a retry does, does not undo the one after it.
+func TestThePlatformSendsAnOlderDocumentLate(t *testing.T) {
+	s := open(t)
+	p := newPlatform(t, s)
+	p.want("PUT", "/tenants/"+a, body("org-a", "", a), 200, "", "")
+	p.want("PUT", "/tenants/"+x, body("org-x", "", x), 200, "", "")
+	first := body("org-c", `, "version": 1, "hostnames": ["old.example"]`, a, c)
+	if state := p.want("PUT", "/tenants/"+c, first, 200, "", ""); state["version"] != float64(1) {
+		t.Fatalf("state %v", state)
+	}
+	p.want("PUT", "/tenants/"+c, body("org-c", `, "version": 2, "hostnames": ["new.example"]`, x, c), 200, "", "")
+	// The answer is the stored state, so the platform sees that it was older.
+	if state := p.want("PUT", "/tenants/"+c, first, 200, "", ""); state["version"] != float64(2) {
+		t.Fatalf("state after the late document: %v", state)
+	}
+	if got := get(t, s, c); got.ParentID != x || len(got.Hostnames) != 1 || got.Hostnames[0] != "new.example" {
+		t.Fatalf("the late document changed the tenant: %+v", got)
+	}
+	p.want("PUT", "/tenants/"+c, body("org-c", `, "version": -1`, x, c), 400, "field", "version")
+}
+
+func TestThePlatformSuspendsResumesAndCancels(t *testing.T) {
+	s := open(t)
+	p := newPlatform(t, s)
+	put(t, s, "org-a", a)
+	created := get(t, s, a).UpdatedAt
+
+	p.want("POST", "/tenants/"+a+":suspend", "", 200, "status", "suspended")
+	suspended := get(t, s, a).UpdatedAt
+	if !suspended.After(created) {
+		t.Fatalf("updated_at did not move with the status: %v, %v", created, suspended)
+	}
+	// Again changes nothing, not even updated_at.
+	p.want("POST", "/tenants/"+a+":suspend", "", 200, "status", "suspended")
+	if again := get(t, s, a).UpdatedAt; !again.Equal(suspended) {
+		t.Fatalf("updated_at moved without a change: %v, %v", suspended, again)
+	}
+	p.want("POST", "/tenants/"+a+":cancel", "", 200, "status", "cancelled")
+	// A cancelled tenant is not suspended: only a resume takes the cancellation back.
+	p.want("POST", "/tenants/"+a+":suspend", "", 200, "status", "cancelled")
+	p.want("POST", "/tenants/"+a+":resume", "", 200, "status", "active")
+	p.want("POST", "/tenants/"+a+":cancel", "", 200, "status", "cancelled")
+	// A put does not change the status.
+	p.want("PUT", "/tenants/"+a, body("org-a", "", a), 200, "status", "cancelled")
+
+	p.want("POST", "/tenants/"+z+":suspend", "", 404, "error", "tenant_not_found")
+
+	// A tenant that is being purged, or is purged, is not there any more.
+	for _, gone := range []string{"purging", "purged"} {
+		if _, err := s.db.Exec(`UPDATE tenants SET status = $1 WHERE org_id = $2`, gone, a); err != nil {
+			t.Fatal(err)
+		}
+		for _, action := range []string{"suspend", "resume", "cancel"} {
+			p.want("POST", "/tenants/"+a+":"+action, "", 404, "error", "tenant_not_found")
+		}
+		p.want("GET", "/tenants/"+a+"/entitlements", "", 404, "error", "tenant_not_found")
+		p.want("PUT", "/tenants/"+a, body("org-a", "", a), 409, "error", "tenant_purged")
+		if got := get(t, s, a).Status; string(got) != gone {
+			t.Fatalf("a %s tenant is %s now", gone, got)
+		}
+	}
+	if _, err := s.SetStatus(ctx, a, tenancy.StatusPurged); err == nil || errors.Is(err, tenancy.ErrNotFound) {
+		t.Fatalf("SetStatus sets a status that only a purge sets: %v", err)
+	}
+}
+
+func TestThePlatformReadsTheEntitlements(t *testing.T) {
+	s := open(t)
+	p := newPlatform(t, s)
+	p.want("PUT", "/tenants/"+a, body("org-a", "", a), 200, "", "")
+	path := "/tenants/" + a + "/entitlements"
+	if _, doc, etag := p.call("GET", path, ""); etag != `"0"` || doc["version"] != float64(0) {
+		t.Fatalf("a tenant without entitlements: %s %v", etag, doc)
+	}
+	p.want("PUT", "/tenants/"+a, body("org-a", `, "entitlements": {"version": 5, "limits": {"seats": {"value": 3}}}`, a), 200, "", "")
+	// An older document is ignored, and that is no error.
+	state := p.want("PUT", "/tenants/"+a, body("org-a", `, "entitlements": {"version": 4, "limits": {}}`, a), 200, "", "")
+	if state["entitlements_version"] != float64(5) {
+		t.Fatalf("state %v", state)
+	}
+	_, doc, etag := p.call("GET", path, "")
+	if limits, _ := doc["limits"].(map[string]any); etag != `"5"` || limits["seats"] == nil {
+		t.Fatalf("%s %v", etag, doc)
+	}
+}
+
+func TestStartControlPlane(t *testing.T) {
+	s := open(t)
+	issuer := authtest.NewPlatform(t, "https://platform.test")
+	t.Setenv("CONTROL_ADDR", "127.0.0.1:0")
+	t.Setenv("TENANCY_PRODUCT", "widgets")
+
+	// Without the keys of the platform there is no control plane, and no error.
+	t.Setenv("AUTH_JWKS_URL", "")
+	off, err := StartControlPlane(ctx, s.db, s)
+	if err != nil || off.Addr != "" {
+		t.Fatalf("without AUTH_JWKS_URL: %q, %v", off.Addr, err)
+	}
+	off.Wait()
+
+	t.Setenv("AUTH_JWKS_URL", issuer.JWKSURL)
+	if _, err := StartControlPlane(ctx, s.db, s); err == nil {
+		t.Fatal("no issuer and no audience, and no error")
+	}
+	t.Setenv("AUTH_ISSUER", issuer.Issuer)
+	t.Setenv("AUTH_AUDIENCE", "widgets")
+	t.Setenv("TENANCY_PRODUCT", "Not A Product")
+	if _, err := StartControlPlane(ctx, s.db, s); err == nil {
+		t.Fatal("a product that is none, and no error")
+	}
+	t.Setenv("TENANCY_PRODUCT", "widgets")
+
+	running, cancel := context.WithCancel(ctx)
+	cp, err := StartControlPlane(running, s.db, s)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.HasPrefix(cp.Addr, "127.0.0.1:") {
+		t.Fatalf("it listens on %s, and CONTROL_ADDR is 127.0.0.1:0", cp.Addr)
+	}
+	get := func(token string) (int, string) {
+		req, _ := http.NewRequest("GET", "http://"+cp.Addr+controlplane.BasePath+"/health", nil)
+		if token != "" {
+			req.Header.Set("Authorization", "Bearer "+token)
+		}
+		res, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer res.Body.Close()
+		raw, _ := io.ReadAll(res.Body)
+		return res.StatusCode, string(raw)
+	}
+	if status, _ := get(""); status != 401 {
+		t.Fatalf("without a token: %d", status)
+	}
+	if status, _ := get(issuer.ServiceToken(t, "widgets", "console", "other.tenant.manage")); status != 403 {
+		t.Fatalf("with the permission of another product: %d", status)
+	}
+	if status, raw := get(issuer.ServiceToken(t, "widgets", "console", "widgets.tenant.manage")); status != 200 || !strings.Contains(raw, `"database"`) {
+		t.Fatalf("health: %d %s", status, raw)
+	}
+	// The address is taken: a second one says so and does not run without a listener.
+	t.Setenv("CONTROL_ADDR", cp.Addr)
+	if _, err := StartControlPlane(ctx, s.db, s); err == nil {
+		t.Fatal("two listeners on one address, and no error")
+	}
+
+	cancel()
+	stopped := make(chan struct{})
+	go func() { cp.Wait(); close(stopped) }()
+	select {
+	case <-stopped:
+	case <-time.After(15 * time.Second):
+		t.Fatal("the control plane did not stop with its context")
+	}
+	if res, err := http.Get("http://" + cp.Addr + controlplane.BasePath + "/health"); err == nil {
+		res.Body.Close()
+		t.Fatalf("the control plane still answers after it stopped: %d", res.StatusCode)
+	}
+}
