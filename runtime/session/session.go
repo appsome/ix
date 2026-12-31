@@ -39,7 +39,7 @@ type Session struct {
 	Subject   string            // who it is, as the login says it
 	Data      map[string]string // what the application remembers; the browser can read it
 	CSRFToken string
-	AuthTime  time.Time // when the person last proved who they are
+	AuthTime  time.Time // when the person last proved who they are; zero when the login does not say
 	ExpiresAt time.Time // when it ends without another request
 	EndsAt    time.Time // when it ends in any case
 
@@ -86,15 +86,15 @@ type Options struct {
 const (
 	// retryCheck is the wait after a check that gave no answer. It is longer than
 	// checkTimeout, so a slow check is not started twice.
-	retryCheck   = time.Minute
-	checkTimeout = 20 * time.Second
+	retryCheck = time.Minute
 )
 
 // Manager starts, finds and ends sessions.
 type Manager struct {
-	opts       Options
-	origins    []string
-	watchEvery time.Duration
+	opts         Options
+	origins      []string
+	watchEvery   time.Duration
+	checkTimeout time.Duration
 }
 
 // NewManager checks o and fills in the defaults.
@@ -105,13 +105,15 @@ func NewManager(o Options) (*Manager, error) {
 	if len(o.AllowedOrigins) == 0 {
 		return nil, errors.New("session: no allowed origins")
 	}
-	m := &Manager{watchEvery: time.Minute}
+	m := &Manager{watchEvery: time.Minute, checkTimeout: 20 * time.Second}
 	for _, origin := range o.AllowedOrigins {
 		u, err := url.Parse(strings.TrimSuffix(origin, "/"))
 		if err != nil || u.Host == "" || u.Scheme != "https" && u.Scheme != "http" || u.Scheme+"://"+u.Host != u.String() {
 			return nil, fmt.Errorf("session: %q is not an origin like https://app.example.com", origin)
 		}
-		m.origins = append(m.origins, strings.ToLower(u.String()))
+		// A browser leaves the default port out of the Origin header.
+		host := strings.TrimSuffix(u.Host, map[string]string{"https": ":443", "http": ":80"}[u.Scheme])
+		m.origins = append(m.origins, strings.ToLower(u.Scheme+"://"+host))
 	}
 	for _, d := range []struct {
 		value    *time.Duration
@@ -156,9 +158,6 @@ func (m *Manager) Start(w http.ResponseWriter, r *http.Request, s Session) error
 	s.ExpiresAt = m.expiry(now, &s)
 	s.CheckAt = now.Add(m.opts.CheckEvery)
 	s.FailingSince = time.Time{}
-	if s.AuthTime.IsZero() {
-		s.AuthTime = now
-	}
 
 	// A login is rare enough to sweep up after the others.
 	if err := m.opts.Store.DeleteExpired(ctx, now); err != nil {
@@ -176,6 +175,11 @@ func (m *Manager) Start(w http.ResponseWriter, r *http.Request, s Session) error
 
 // End signs out the browser that sent r.
 func (m *Manager) End(w http.ResponseWriter, r *http.Request) error {
+	// Another site can make the browser send a request, but without the cookie. Its
+	// answer must not take the cookie away.
+	if m.Cookie(r, "") == "" {
+		return nil
+	}
 	if err := m.delete(r); err != nil {
 		return err
 	}
@@ -225,7 +229,8 @@ func From(ctx context.Context) (*Session, bool) {
 // and middleware.OptionalAuthenticate after it can check the token.
 //
 // The context of a request that takes longer, such as a WebSocket, is cancelled within
-// a minute after the session has ended.
+// a minute after the session has ended. A WebSocket does not count as use: a page
+// opens it again by itself, also when nobody is there.
 func (m *Manager) Protect(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		s, err := m.find(r)
@@ -255,7 +260,7 @@ func (m *Manager) Protect(next http.Handler) http.Handler {
 
 		ctx, cancel := context.WithCancel(context.WithValue(auth.WithPrincipal(r.Context(), p), contextKey{}, s))
 		defer cancel()
-		defer time.AfterFunc(m.watchEvery, func() { m.watch(ctx, cancel, s.key) }).Stop()
+		defer time.AfterFunc(m.watchEvery, func() { m.watch(ctx, cancel, r, s.key) }).Stop()
 		w.Header().Set("Cache-Control", "no-store")
 		next.ServeHTTP(w, r.WithContext(ctx))
 	})
@@ -352,35 +357,45 @@ func (m *Manager) mayUse(r *http.Request, s *Session) bool {
 // renew moves the expiry of a session that is in use, and asks Options.Check when it
 // is time. It returns nil when the session has ended.
 func (m *Manager) renew(r *http.Request, s *Session) (*Session, error) {
-	ctx, now := r.Context(), m.now()
-	if m.opts.Check != nil && s.Secret != nil && !now.Before(s.CheckAt) {
+	if m.due(s) {
 		ended, err := m.check(r, s)
 		if ended || err != nil {
 			return nil, err
 		}
 	}
-	// Once a minute is enough, and saves a write per request.
-	if until := m.expiry(now, s); until.Sub(s.ExpiresAt) >= min(time.Minute, m.opts.Idle/10) {
-		err := m.opts.Store.Update(ctx, s.key, func(s *Session) bool {
-			s.ExpiresAt = until
-			return true
-		})
-		if errors.Is(err, ErrNotFound) {
-			return nil, nil
-		}
-		if err != nil {
-			return nil, err
-		}
-		s.ExpiresAt = until
+	if r.Header.Get("Upgrade") != "" {
+		return s, nil
 	}
+	// Once a minute is enough, and saves a write per request.
+	step, until := min(time.Minute, m.opts.Idle/10), m.expiry(m.now(), s)
+	if until.Sub(s.ExpiresAt) < step {
+		return s, nil
+	}
+	err := m.opts.Store.Update(r.Context(), s.key, func(stored *Session) bool {
+		if until.Sub(stored.ExpiresAt) < step {
+			return false // another request was first
+		}
+		stored.ExpiresAt = until
+		return true
+	})
+	if errors.Is(err, ErrNotFound) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	s.ExpiresAt = until
 	return s, nil
+}
+
+func (m *Manager) due(s *Session) bool {
+	return m.opts.Check != nil && s.Secret != nil && !m.now().Before(s.CheckAt)
 }
 
 func (m *Manager) check(r *http.Request, s *Session) (ended bool, err error) {
 	// The request may be gone before the answer is here. A new secret would be lost with
 	// it, and the old one may be worth nothing any more.
-	ctx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), checkTimeout)
-	defer cancel()
+	ctx := context.WithoutCancel(r.Context())
 
 	// Whoever moves CheckAt is the one that asks. The others go on.
 	mine := false
@@ -397,27 +412,32 @@ func (m *Manager) check(r *http.Request, s *Session) (ended bool, err error) {
 		return false, err
 	}
 
-	secret, err := m.opts.Check(ctx, s)
+	checkCtx, cancel := context.WithTimeout(ctx, m.checkTimeout)
+	secret, err := m.opts.Check(checkCtx, s)
+	cancel()
 	if errors.Is(err, ErrEnded) {
 		return true, m.opts.Store.Delete(ctx, s.key)
 	}
-	now := m.now()
+	now, failingSince := m.now(), s.FailingSince
 	if err != nil {
 		m.opts.OnError(r, err)
-		if !s.FailingSince.IsZero() && now.Sub(s.FailingSince) >= m.opts.CheckGrace {
+		// Failures are one outage when they are less than CheckGrace apart. Nobody knows
+		// how the provider was in a longer time without requests. After a failure,
+		// CheckAt is the last try and retryCheck.
+		if failingSince.IsZero() || now.Sub(s.CheckAt.Add(-retryCheck)) >= m.opts.CheckGrace {
+			failingSince = now
+		} else if now.Sub(failingSince) >= m.opts.CheckGrace {
 			return true, m.opts.Store.Delete(ctx, s.key)
 		}
 	}
 	updateErr := m.opts.Store.Update(ctx, s.key, func(stored *Session) bool {
-		switch {
-		case err == nil:
+		if err == nil {
 			stored.Secret, stored.CheckAt, stored.FailingSince = secret, now.Add(m.opts.CheckEvery), time.Time{}
-		case stored.FailingSince.IsZero():
-			stored.FailingSince = now
-		default:
-			return false
+			return true
 		}
-		return true
+		changed := !stored.FailingSince.Equal(failingSince)
+		stored.FailingSince = failingSince
+		return changed
 	})
 	if errors.Is(updateErr, ErrNotFound) {
 		return true, nil
@@ -428,12 +448,21 @@ func (m *Manager) check(r *http.Request, s *Session) (ended bool, err error) {
 	return false, updateErr
 }
 
-// watch cancels a request when its session has ended.
-func (m *Manager) watch(ctx context.Context, cancel context.CancelFunc, key []byte) {
+// watch cancels a request when its session has ended, and asks Options.Check when it is
+// time, as a new request would.
+func (m *Manager) watch(ctx context.Context, cancel context.CancelFunc, r *http.Request, key []byte) {
 	tick := time.NewTicker(m.watchEvery)
 	defer tick.Stop()
 	for {
 		s, err := m.opts.Store.Get(ctx, key)
+		if err == nil && m.due(s) {
+			s.key = key
+			var ended bool
+			if ended, err = m.check(r, s); ended {
+				cancel()
+				return
+			}
+		}
 		if errors.Is(err, ErrNotFound) || err == nil && !m.now().Before(s.ExpiresAt) {
 			cancel()
 			return
@@ -465,7 +494,7 @@ func (m *Manager) expiry(now time.Time, s *Session) time.Time {
 // a login that is on its way. An age of 0 removes it.
 func (m *Manager) SetCookie(w http.ResponseWriter, name, value string, age time.Duration) {
 	c := &http.Cookie{
-		Name:     m.cookieName(name),
+		Name:     m.CookieName(name),
 		Value:    value,
 		Path:     "/",
 		MaxAge:   int(age / time.Second),
@@ -481,14 +510,15 @@ func (m *Manager) SetCookie(w http.ResponseWriter, name, value string, age time.
 
 // Cookie returns the value of a cookie from SetCookie, or "".
 func (m *Manager) Cookie(r *http.Request, name string) string {
-	c, err := r.Cookie(m.cookieName(name))
+	c, err := r.Cookie(m.CookieName(name))
 	if err != nil {
 		return ""
 	}
 	return c.Value
 }
 
-func (m *Manager) cookieName(name string) string {
+// CookieName is the name of a cookie of SetCookie, as the browser sends it.
+func (m *Manager) CookieName(name string) string {
 	full := m.opts.CookieName
 	if name != "" {
 		full += "-" + name

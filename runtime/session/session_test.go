@@ -98,13 +98,17 @@ func TestStart(t *testing.T) {
 		t.Errorf("cookie: %+v", c)
 	}
 	s := w.session(c)
-	if s == nil || s.Subject != "ada" || s.Data["name"] != "Ada" || !s.AuthTime.Equal(w.now) ||
+	if s == nil || s.Subject != "ada" || s.Data["name"] != "Ada" || !s.AuthTime.IsZero() ||
 		s.CSRFToken == "chosen" || len(s.CSRFToken) != 43 || s.CSRFToken == c.Value {
 		t.Errorf("session: %+v", s)
 	}
 	_, seen := w.send("GET", c)
 	if p, _ := auth.PrincipalFrom(seen.Context()); p.Subject != "user:ada" {
 		t.Errorf("principal: %+v", p)
+	}
+	at := w.now.Add(-time.Hour)
+	if s := w.session(w.login(Session{Subject: "ada", AuthTime: at})); !s.AuthTime.Equal(at) {
+		t.Errorf("auth time: %v", s.AuthTime)
 	}
 	if err := w.Start(httptest.NewRecorder(), httptest.NewRequest("GET", "/", nil), Session{}); err == nil {
 		t.Error("a session without a subject was started")
@@ -188,15 +192,20 @@ func TestExpiry(t *testing.T) {
 	step(time.Second, false, false)
 }
 
-// countingStore counts updates.
+// countingStore counts the updates that write.
 type countingStore struct {
 	Store
 	updates atomic.Int32
 }
 
 func (c *countingStore) Update(ctx context.Context, key []byte, change func(*Session) bool) error {
-	c.updates.Add(1)
-	return c.Store.Update(ctx, key, change)
+	return c.Store.Update(ctx, key, func(s *Session) bool {
+		write := change(s)
+		if write {
+			c.updates.Add(1)
+		}
+		return write
+	})
 }
 
 func TestProtect_WritesAtMostOnceAMinute(t *testing.T) {
@@ -209,6 +218,49 @@ func TestProtect_WritesAtMostOnceAMinute(t *testing.T) {
 	}
 	if n := store.updates.Load(); n != 3 {
 		t.Errorf("%d writes in three minutes, want 3", n)
+	}
+}
+
+func TestProtect_ParallelRequestsWriteOnce(t *testing.T) {
+	store := &countingStore{Store: &crowdStore{Store: NewMemoryStore(), all: make(chan struct{})}}
+	w := newWorld(t, func(o *Options) { o.Store = store })
+	c := w.login(Session{Subject: "ada"})
+	w.now = w.now.Add(2 * time.Minute)
+	var wg sync.WaitGroup
+	for range 10 {
+		wg.Go(func() { w.send("GET", c) })
+	}
+	wg.Wait()
+	if n := store.updates.Load(); n != 1 {
+		t.Errorf("%d writes, want 1", n)
+	}
+}
+
+func TestProtect_WebSocketIsNoUse(t *testing.T) {
+	w := newWorld(t, func(o *Options) { o.Idle = time.Hour })
+	c := w.login(Session{Subject: "ada"})
+	lived := time.Duration(0)
+	for ; lived < 3*time.Hour; lived += time.Minute {
+		w.now = w.now.Add(time.Minute)
+		if _, seen := w.send("GET", c, "Upgrade", "websocket", "Origin", origin); seen == nil {
+			t.Fatal("refused")
+		} else if _, ok := From(seen.Context()); !ok {
+			break
+		}
+	}
+	if lived != 59*time.Minute {
+		t.Errorf("a page that only opens WebSockets keeps its session for %v, want 59m", lived)
+	}
+}
+
+func TestAllowedOrigins_DefaultPort(t *testing.T) {
+	w := newWorld(t, func(o *Options) { o.AllowedOrigins = []string{origin + ":443", "http://dev.example.com:80"} })
+	c := w.login(Session{Subject: "ada"})
+	token := w.session(c).CSRFToken
+	for _, from := range []string{origin, "http://dev.example.com"} {
+		if _, seen := w.send("POST", c, CSRFHeader, token, "Origin", from); seen == nil {
+			t.Errorf("%s was refused", from)
+		}
 	}
 }
 
@@ -314,6 +366,12 @@ func TestEnd(t *testing.T) {
 	if w.session(c) != nil || w.session(other) == nil {
 		t.Error("the session is still there, or the other one is not")
 	}
+
+	// The browser leaves the cookie out of a request from another site.
+	rec = httptest.NewRecorder()
+	if err := w.End(rec, httptest.NewRequest("POST", "/", nil)); err != nil || len(rec.Result().Cookies()) != 0 {
+		t.Errorf("without a cookie: %v %v", err, rec.Result().Cookies())
+	}
 }
 
 func TestEndSubject(t *testing.T) {
@@ -405,6 +463,15 @@ func TestCheck(t *testing.T) {
 	step(time.Minute, false, "s+++")
 	step(0, false)
 
+	// Two failures far apart are no long outage: nobody knows how it was in between.
+	answer = nil
+	c = w.login(Session{Subject: "ada", Secret: []byte("u")})
+	answer = errors.New("unreachable")
+	step(15*time.Minute, true, "u")
+	step(2*time.Hour, true, "u")
+	step(59*time.Minute, true, "u")
+	step(time.Minute, false, "u")
+
 	answer = nil
 	c = w.login(Session{Subject: "ada", Secret: []byte("t")})
 	answer = ErrEnded
@@ -476,6 +543,64 @@ func TestCheck_KeepsTheSecretWhenTheBrowserLeaves(t *testing.T) {
 	w.Protect(http.NotFoundHandler()).ServeHTTP(httptest.NewRecorder(), r)
 	if s := w.session(c); s == nil || string(s.Secret) != "new" {
 		t.Errorf("session: %+v", s)
+	}
+}
+
+// ctxStore refuses to work for a context that has ended, as a database does.
+type ctxStore struct{ Store }
+
+func (c ctxStore) Update(ctx context.Context, key []byte, change func(*Session) bool) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	return c.Store.Update(ctx, key, change)
+}
+
+func TestCheck_KeepsTheSecretOfASlowAnswer(t *testing.T) {
+	w := newWorld(t, func(o *Options) {
+		o.Store = ctxStore{NewMemoryStore()}
+		o.Check = func(ctx context.Context, _ *Session) ([]byte, error) {
+			<-ctx.Done() // the answer comes at the last moment
+			return []byte("new"), nil
+		}
+	})
+	w.checkTimeout = 10 * time.Millisecond
+	c := w.login(Session{Subject: "ada", Secret: []byte("old")})
+	w.now = w.now.Add(time.Hour)
+	if s := w.session(c); s == nil || string(s.Secret) != "new" {
+		t.Errorf("session: %+v", s)
+	}
+}
+
+func TestProtect_ChecksLongRequests(t *testing.T) {
+	var now atomic.Pointer[time.Time]
+	start := time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
+	now.Store(&start)
+	var asked atomic.Int32
+	w := newWorld(t, func(o *Options) {
+		o.Now = func() time.Time { return *now.Load() }
+		o.Check = func(context.Context, *Session) ([]byte, error) {
+			asked.Add(1)
+			return nil, ErrEnded
+		}
+	})
+	w.watchEvery = 5 * time.Millisecond
+	c := w.login(Session{Subject: "ada", Secret: []byte("s")})
+	r := httptest.NewRequest("GET", "/", nil)
+	r.AddCookie(c)
+	r.Header.Set("Upgrade", "websocket")
+	r.Header.Set("Origin", origin)
+	w.Protect(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+		later := start.Add(16 * time.Minute)
+		now.Store(&later)
+		select {
+		case <-r.Context().Done():
+		case <-time.After(5 * time.Second):
+			t.Error("the provider was not asked while the request was open")
+		}
+	})).ServeHTTP(httptest.NewRecorder(), r)
+	if asked.Load() != 1 {
+		t.Errorf("asked %d times", asked.Load())
 	}
 }
 

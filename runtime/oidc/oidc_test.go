@@ -18,6 +18,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/appsome/ix/runtime/auth"
 	"github.com/appsome/ix/runtime/oidc/oidctest"
 	"github.com/appsome/ix/runtime/session"
 )
@@ -199,10 +200,22 @@ func TestLogin_WhereItGoes(t *testing.T) {
 		"javascript:alert(1)":           "/home",
 		"evil.example":                  "/home",
 		"/" + strings.Repeat("x", 4000): "/home",
+		longest:                         longest,
+		longest + "x":                   "/home",
 	} {
 		a.login("?return_to="+url.QueryEscape(returnTo), page)
 	}
+
+	// Browsers drop a cookie of more than 4096 bytes.
+	res := httptest.NewRecorder()
+	a.ServeHTTP(res, httptest.NewRequest("GET", "/auth/login?return_to="+url.QueryEscape(longest), nil))
+	if cookie := res.Header().Get("Set-Cookie"); len(cookie) > 3000 {
+		t.Errorf("the login cookie has %d bytes", len(cookie))
+	}
 }
+
+// longest is the longest return_to that is kept, with characters that JSON makes long.
+var longest = "/a?x" + strings.Repeat("<&>", 332) // 1000 bytes
 
 func TestLogin_PassesPromptAndHint(t *testing.T) {
 	a := newApp(t, nil)
@@ -285,23 +298,21 @@ func TestCallback_OnlyForTheLoginItBelongsTo(t *testing.T) {
 			t.Errorf("%s: ended at %q", name, body)
 		}
 	}
-	first := a.callbackOf("?return_to=/first")
-	second := a.callbackOf("?return_to=/second")
-	refused("another login", first)
-	refused("no state", "/auth/callback?code=x")
-	refused("error with a wrong state", "/auth/callback?error=access_denied&state=x")
-	if a.who() != nil {
-		t.Fatal("signed in")
-	}
-	if _, body := a.get(second); body != "page /second" || a.who() == nil {
-		t.Errorf("the right callback ended at %q", body)
+	// Tabs that find out at once that the session is over.
+	first, second, third := a.callbackOf("?return_to=/1"), a.callbackOf("?return_to=/2"), a.callbackOf("?return_to=/3")
+	for callback, page := range map[string]string{second: "/2", first: "/1", third: "/3"} {
+		if _, body := a.get(callback); body != "page "+page {
+			t.Errorf("tab %s ended at %q", page, body)
+		}
 	}
 	refused("replay", second)
+	refused("no state", "/auth/callback?code=x")
+	refused("error with a wrong state", "/auth/callback?error=access_denied&state=x")
 
 	// The callback of somebody else does not work in this browser.
-	third := a.callbackOf("")
+	other := a.callbackOf("")
 	a.browser = a.newBrowser()
-	refused("another browser", third)
+	refused("another browser", other)
 	if a.who() != nil {
 		t.Error("signed in with the login of somebody else")
 	}
@@ -309,6 +320,27 @@ func TestCallback_OnlyForTheLoginItBelongsTo(t *testing.T) {
 	late := a.callbackOf("")
 	a.wait(flowAge)
 	refused("too late", late)
+}
+
+func TestLogin_LimitsTheLoginsOnTheirWay(t *testing.T) {
+	a := newApp(t, nil)
+	var old []string
+	for range maxFlows {
+		old = append(old, a.callbackOf(""))
+	}
+	last := a.callbackOf("?return_to=/last")
+	u, _ := url.Parse(a.url)
+	if cookies := a.browser.Jar.Cookies(u); len(cookies) != 1 {
+		t.Errorf("%d cookies", len(cookies))
+	}
+	for _, callback := range old {
+		if _, body := a.get(callback); body != "page /login?error=state" {
+			t.Errorf("an old login ended at %q", body)
+		}
+	}
+	if _, body := a.get(last); body != "page /last" {
+		t.Errorf("the last login ended at %q", body)
+	}
 }
 
 func TestLogin_ReplacesTheSession(t *testing.T) {
@@ -374,6 +406,26 @@ func TestCheck(t *testing.T) {
 	a.wait(2 * time.Minute)
 	if a.who() != nil {
 		t.Error("still signed in after the provider ended it")
+	}
+}
+
+// A provider that takes the secret only in the header ends a session also when a new
+// replica asks first.
+func TestCheck_NewReplica(t *testing.T) {
+	a := newApp(t, nil)
+	a.login("", "/")
+	var err error
+	if a.Handler, err = New(a.cfg); err != nil {
+		t.Fatal(err)
+	}
+	a.provider.Set(func(b *oidctest.Behavior) { b.RefreshError = "invalid_grant" })
+	before := len(a.provider.Requests("/token"))
+	a.wait(16 * time.Minute)
+	if a.who() != nil {
+		t.Error("still signed in after the provider ended it")
+	}
+	if n := len(a.provider.Requests("/token")) - before; n != 1 {
+		t.Errorf("the refresh token was sent %d times", n)
 	}
 }
 
@@ -444,6 +496,22 @@ func TestLogout(t *testing.T) {
 	}
 }
 
+func TestLogout_PageLeaves(t *testing.T) {
+	a := newApp(t, nil)
+	a.login("", "/")
+	ctx, leave := context.WithCancel(context.Background())
+	a.cfg.OnLogout = func(context.Context, *session.Session) { leave() }
+	u, _ := url.Parse(a.url)
+	r := httptest.NewRequest("POST", "/auth/logout", nil).WithContext(ctx)
+	r.AddCookie(a.browser.Jar.Cookies(u)[0])
+	r.Header.Set("Origin", a.url)
+	r.Header.Set(session.CSRFHeader, a.who().CSRF)
+	a.ServeHTTP(httptest.NewRecorder(), r)
+	if a.provider.ValidRefreshTokens() != 0 || len(a.errs) != 0 {
+		t.Errorf("%d refresh tokens, errors %q", a.provider.ValidRefreshTokens(), a.errs)
+	}
+}
+
 func TestLogoutAll(t *testing.T) {
 	a := newApp(t, nil)
 	first := a.browser
@@ -462,12 +530,29 @@ func TestLogoutAll(t *testing.T) {
 	if a.browser = first; a.who() != nil {
 		t.Error("the other browser is still signed in")
 	}
+
+	// A principal from elsewhere, such as a bearer token, has no browsers.
+	r := httptest.NewRequest("POST", "/auth/logout-all", nil)
+	r = r.WithContext(auth.WithPrincipal(r.Context(), &auth.Principal{Subject: "svc:x"}))
+	res := httptest.NewRecorder()
+	a.ServeHTTP(res, r)
+	if res.Code != http.StatusUnauthorized {
+		t.Errorf("with a principal from elsewhere: %d", res.Code)
+	}
 }
 
 func TestSecretInBody(t *testing.T) {
 	a := newApp(t, nil)
 	a.provider.Set(func(b *oidctest.Behavior) { b.SecretInBody = true })
 	a.login("", "/")
+	a.wait(16 * time.Minute)
+	if a.who() == nil {
+		t.Fatal("signed out")
+	}
+	// The header once, then only the body.
+	if n := len(a.provider.Requests("/token")); n != 3 {
+		t.Errorf("%d calls to the token endpoint, want 3", n)
+	}
 	a.post("/auth/logout", a.who().CSRF)
 	if len(a.errs) != 0 || a.provider.ValidRefreshTokens() != 0 {
 		t.Errorf("%d refresh tokens, errors: %q", a.provider.ValidRefreshTokens(), a.errs)
