@@ -1,0 +1,104 @@
+# Block: `tenancy`
+
+A service that serves many tenants, and gets them from a platform: the platform puts
+each tenant with its place in a tree of orgs, and the service shows a request the rows
+of the orgs it may see. The types, the rules of a path and the scoper are imported
+from `runtime/tenancy`; this block vendors the tables and the store.
+
+Status: **available**. `ix add tenancy` vendors:
+
+- the tables `tenants` and `tenant_hostnames` in `schema.sql`, and their queries. Run
+  `ix migrate new tenants` and `ix generate` afterwards.
+- `internal/tenants`: `Store` (`Put`, `Get`, `SubtreeIDs`, `InSubtree`, `Parents`) and
+  `Scope`, which answers which orgs a request may see.
+- the scalar `UUID` in the GraphQL schema, for the id of an org.
+- `tenancy.Memo` on the GraphQL endpoint, so that a request asks for its orgs once.
+
+The block has no API for the platform yet: call `Store.Put` from your own handler.
+
+## A tenant
+
+A tenant is an org, known by the UUID the platform gave it. It has:
+
+- `path`: the labels of the orgs from the root to the tenant, joined by dots. A label
+  is the id of an org as 32 hex digits. The last label is the tenant, and the one
+  before it is its parent. At most 64 labels.
+- `slug`: 3 to 32 lower-case letters, digits and `-`. Unique, and it never changes.
+- `org_key`: optional; 4 to 8 lower-case letters and digits. Unique, and it never
+  changes: a tenant made without one does not get one later.
+- `status`: `active`, `suspended`, `cancelled`, `purging` or `purged`.
+- `parties`, `entitlements` and `config`: JSON of the platform. Entitlements and
+  config each have a version.
+- hostnames: at most 20, each of one tenant.
+
+## The rules of a put
+
+`Store.Put(ctx, orgID, in)` stores the tenant as the platform describes it, and can be
+repeated:
+
+- a new tenant is active. A put never changes the status.
+- slug and org_key never change: `tenancy.ErrImmutable`.
+- a tenant that is being purged, or is purged, does not come back: `tenancy.ErrGone`.
+- path, parent, parties and hostnames are replaced. The paths of the tenants below
+  are not rewritten: the platform puts each with its own.
+- entitlements and config are each replaced unless the stored version is higher. An
+  older document is ignored, and `PutResult` says so; that is no error.
+- a slug, org_key or hostname of another tenant: `tenancy.ErrConflict`.
+- a document that breaks a rule of its fields: a `*tenancy.InvalidError`, which names
+  the field.
+
+Puts of one tenant at the same time run one after the other. A child can arrive
+before its parent.
+
+## The orgs a request may see
+
+```go
+scope := tenantStore.Scope()
+orgs, err := scope.OrgIDs(ctx)            // for a read
+org, err := scope.TargetOrg(ctx, orgID)   // for a write; "" is the org of the caller
+```
+
+The scope comes from the principal of the request (`auth.PrincipalFrom`): its org,
+and the tenants below it when its `org_scope` is `subtree`. A request without a
+principal sees no org. An org out of scope is `tenancy.ErrOutOfScope`: answer it as
+"not found", because for the caller that org does not exist. The scope says nothing
+about permissions; check those with the `authz` block.
+
+`Store.InSubtree` fits `middleware.ScopeChecker`, and `Store.Parents` fits
+`authz.Tree.Replace`.
+
+## An entity of a tenant
+
+```bash
+ix add entity --name invoice --tenant
+```
+
+makes the slice of an entity whose rows belong to a tenant. Add the table yourself:
+
+```sql
+CREATE TABLE invoices (
+    id     bigserial PRIMARY KEY,
+    org_id uuid NOT NULL REFERENCES tenants (org_id),
+    name   text NOT NULL
+);
+CREATE INDEX invoices_org_id ON invoices (org_id, id);
+```
+
+Every query that reads or changes a row has `org_id = ANY(org_ids)`, and the
+repository fills the orgs in from the scope:
+
+```go
+invoices := invoice.NewRepository(db.New(database), tenantStore.Scope())
+row, err := invoices.GetInvoice(ctx, id) // sql.ErrNoRows for a row of another org
+```
+
+A query you add to the file must take `org_ids` too: nothing checks that for you.
+The pages made with `--frontend` do not show or ask for the org; a row is made in the
+org of the caller.
+
+## Limits
+
+- `SubtreeIDs` reads the path of every tenant. That is fine for some thousands of
+  tenants; beyond that, keep the path in an `ltree` column with a GiST index.
+- The orgs of a request go to the database as an array. A caller above some tens of
+  thousands of tenants needs a join on the path instead.

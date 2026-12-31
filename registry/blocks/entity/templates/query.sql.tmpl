@@ -1,3 +1,40 @@
+{{if .Tenant -}}
+-- sqlc CRUD queries for {{.NamePascal}} ({{.Module}}), an entity that belongs to a tenant.
+-- Assumes a `{{.NamePlural}}` table with at least (id bigserial pk, org_id uuid, name text).
+-- Add the table to internal/datastore/schema.sql, then `ix generate`.
+--
+-- Every query that reads or changes a row takes org_ids, the orgs the request may
+-- see: a row of another org does not exist for it. The repository fills them in.
+
+-- name: Create{{.NamePascal}} :one
+INSERT INTO {{.NamePlural}} (org_id, name) VALUES ($1, $2) RETURNING *;
+
+-- name: Get{{.NamePascal}} :one
+SELECT * FROM {{.NamePlural}} WHERE id = $1 AND org_id = ANY(sqlc.arg('org_ids')::text[]::uuid[]);
+
+-- name: List{{.NamePascal}} :many
+-- Dynamic ORDER BY via the sqlc CASE pattern: order_by is the lowercase
+-- column name ('id', 'name'); unmatched CASEs are NULL and fall through to
+-- the id DESC tiebreaker. Extend the CASE list as you add sortable columns.
+SELECT * FROM {{.NamePlural}}
+WHERE org_id = ANY(sqlc.arg('org_ids')::text[]::uuid[])
+ORDER BY
+  CASE WHEN @order_by::text = 'name' AND NOT @order_desc::boolean THEN name END ASC,
+  CASE WHEN @order_by::text = 'name' AND @order_desc::boolean THEN name END DESC,
+  CASE WHEN @order_by::text = 'id' AND NOT @order_desc::boolean THEN id END ASC,
+  id DESC
+LIMIT @page_limit OFFSET @page_offset;
+
+-- name: Count{{.NamePascal}} :one
+SELECT count(*) FROM {{.NamePlural}} WHERE org_id = ANY(sqlc.arg('org_ids')::text[]::uuid[]);
+
+-- name: Update{{.NamePascal}} :one
+UPDATE {{.NamePlural}} SET name = $2
+WHERE id = $1 AND org_id = ANY(sqlc.arg('org_ids')::text[]::uuid[]) RETURNING *;
+
+-- name: Delete{{.NamePascal}} :execrows
+DELETE FROM {{.NamePlural}} WHERE id = $1 AND org_id = ANY(sqlc.arg('org_ids')::text[]::uuid[]);
+{{else -}}
 -- sqlc CRUD queries for {{.NamePascal}} ({{.Module}}).
 -- Assumes a `{{.NamePlural}}` table with at least (id bigserial pk, name text).
 -- Add the table to internal/datastore/schema.sql, then `ix generate`.
@@ -28,3 +65,4 @@ UPDATE {{.NamePlural}} SET name = $2 WHERE id = $1 RETURNING *;
 
 -- name: Delete{{.NamePascal}} :exec
 DELETE FROM {{.NamePlural}} WHERE id = $1;
+{{end -}}

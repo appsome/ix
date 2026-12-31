@@ -1,0 +1,261 @@
+// Package tenants keeps the tenants that the platform pushes to {{.Module}} (tenancy
+// block). The platform is the source of truth: this is a mirror with the rules of a
+// put. See the README of the block.
+package tenants
+
+import (
+	"context"
+	"database/sql"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"slices"
+
+	"github.com/google/uuid"
+	"github.com/lib/pq"
+
+	"github.com/appsome/ix/runtime/tenancy"
+
+	"{{.Module}}/internal/datastore/pkg/db"
+)
+
+// Store keeps the tenants in the tables tenants and tenant_hostnames.
+type Store struct {
+	db *sql.DB
+	q  *db.Queries
+}
+
+// New returns the store of the database.
+func New(database *sql.DB) *Store {
+	return &Store{db: database, q: db.New(database)}
+}
+
+// Scope answers which orgs a request may see, from its principal and these tenants.
+func (s *Store) Scope() *tenancy.Scoper { return tenancy.NewScoper(s.SubtreeIDs) }
+
+// PutInput is the document of a tenant, as the platform sent it.
+type PutInput struct {
+	Path, ParentID, Slug, OrgKey string
+	Hostnames                    []string
+	Parties                      json.RawMessage // a JSON array; nil is none
+	// Entitlements and Config are nil when the document has none: then what is stored
+	// stays.
+	Entitlements, Config               json.RawMessage
+	EntitlementsVersion, ConfigVersion int64
+}
+
+// PutResult says what a put did.
+type PutResult struct {
+	Tenant  tenancy.Tenant
+	Created bool
+	// EntitlementsApplied and ConfigApplied are false when the document had none, or
+	// an older version than the stored one.
+	EntitlementsApplied, ConfigApplied bool
+}
+
+// Put stores the tenant as the platform describes it. The rules:
+//
+//   - a new tenant is active;
+//   - slug and org_key never change: tenancy.ErrImmutable;
+//   - a tenant that is being purged, or is purged, does not come back: tenancy.ErrGone;
+//   - the place in the tree (path, parent) and the parties are replaced. The paths of
+//     the tenants below are not rewritten: the platform puts each with its own;
+//   - entitlements and config are each replaced unless the stored version is higher;
+//     an older document is ignored, and that is no error;
+//   - the hostnames are replaced as a set;
+//   - a slug, org_key or hostname of another tenant: tenancy.ErrConflict;
+//   - a document that breaks a rule of its fields: a *tenancy.InvalidError.
+//
+// Put never changes the status. Nothing is stored when it returns an error.
+func (s *Store) Put(ctx context.Context, orgID string, in PutInput) (PutResult, error) {
+	orgID, err := tenancy.CanonicalOrgID(orgID)
+	if err != nil {
+		return PutResult{}, err
+	}
+	if err := tenancy.ValidatePath(in.Path, orgID, in.ParentID); err != nil {
+		return PutResult{}, err
+	}
+	hosts := make([]string, len(in.Hostnames))
+	for i, host := range in.Hostnames {
+		hosts[i] = tenancy.NormalizeHost(host)
+	}
+	slices.Sort(hosts)
+	hosts = slices.Compact(hosts)
+	if err := tenancy.ValidateIdentity(in.Slug, in.OrgKey, hosts); err != nil {
+		return PutResult{}, err
+	}
+	if in.Parties == nil {
+		in.Parties = json.RawMessage("[]")
+	}
+	switch {
+	case !isJSON(in.Parties, '['):
+		return PutResult{}, &tenancy.InvalidError{Field: "parties", Reason: "must be a JSON array"}
+	case in.Entitlements != nil && !isJSON(in.Entitlements, '{'):
+		return PutResult{}, &tenancy.InvalidError{Field: "entitlements", Reason: "must be a JSON object"}
+	case in.Config != nil && !isJSON(in.Config, '{'):
+		return PutResult{}, &tenancy.InvalidError{Field: "config", Reason: "must be a JSON object"}
+	}
+	id := uuid.MustParse(orgID)
+	var parent uuid.NullUUID
+	if in.ParentID != "" {
+		parent = uuid.NullUUID{UUID: uuid.MustParse(in.ParentID), Valid: true}
+	}
+
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return PutResult{}, fmt.Errorf("tenants: put %s: %w", orgID, err)
+	}
+	defer func() { _ = tx.Rollback() }()
+	q := s.q.WithTx(tx)
+
+	if err := q.LockTenantPut(ctx, orgID); err != nil {
+		return PutResult{}, putError(orgID, err)
+	}
+	res := PutResult{EntitlementsApplied: in.Entitlements != nil, ConfigApplied: in.Config != nil}
+	// FOR UPDATE: the status does not change while the put looks at it.
+	row, err := q.GetTenantForUpdate(ctx, id)
+	switch {
+	case errors.Is(err, sql.ErrNoRows):
+		res.Created = true
+		row, err = q.InsertTenant(ctx, db.InsertTenantParams{
+			OrgID: id, ParentID: parent, Path: in.Path, Slug: in.Slug,
+			OrgKey: sql.NullString{String: in.OrgKey, Valid: in.OrgKey != ""}, Parties: in.Parties,
+			Entitlements: orEmpty(in.Entitlements), EntitlementsVersion: in.EntitlementsVersion,
+			Config: orEmpty(in.Config), ConfigVersion: in.ConfigVersion,
+		})
+	case err != nil:
+	case tenancy.Status(row.Status).Gone():
+		return PutResult{}, tenancy.ErrGone
+	case row.Slug != in.Slug || row.OrgKey.String != in.OrgKey:
+		return PutResult{}, tenancy.ErrImmutable
+	default:
+		res.EntitlementsApplied = in.Entitlements != nil && in.EntitlementsVersion >= row.EntitlementsVersion
+		res.ConfigApplied = in.Config != nil && in.ConfigVersion >= row.ConfigVersion
+		update := db.UpdateTenantParams{
+			OrgID: id, ParentID: parent, Path: in.Path, Parties: in.Parties,
+			Entitlements: row.Entitlements, EntitlementsVersion: row.EntitlementsVersion,
+			Config: row.Config, ConfigVersion: row.ConfigVersion,
+		}
+		if res.EntitlementsApplied {
+			update.Entitlements, update.EntitlementsVersion = in.Entitlements, in.EntitlementsVersion
+		}
+		if res.ConfigApplied {
+			update.Config, update.ConfigVersion = in.Config, in.ConfigVersion
+		}
+		row, err = q.UpdateTenant(ctx, update)
+	}
+	if err != nil {
+		return PutResult{}, putError(orgID, err)
+	}
+	if err := q.DeleteTenantHostnames(ctx, id); err != nil {
+		return PutResult{}, putError(orgID, err)
+	}
+	for _, host := range hosts {
+		if err := q.InsertTenantHostname(ctx, db.InsertTenantHostnameParams{Hostname: host, OrgID: id}); err != nil {
+			return PutResult{}, putError(orgID, err)
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return PutResult{}, putError(orgID, err)
+	}
+	res.Tenant = tenant(row, hosts)
+	return res, nil
+}
+
+func isJSON(doc json.RawMessage, first byte) bool { return json.Valid(doc) && doc[0] == first }
+
+func orEmpty(doc json.RawMessage) json.RawMessage {
+	if doc == nil {
+		return json.RawMessage("{}")
+	}
+	return doc
+}
+
+// putError names a unique value that another tenant has as tenancy.ErrConflict.
+func putError(orgID string, err error) error {
+	var pqErr *pq.Error
+	if errors.As(err, &pqErr) && pqErr.Code == "23505" {
+		return fmt.Errorf("%w (%s)", tenancy.ErrConflict, pqErr.Constraint)
+	}
+	return fmt.Errorf("tenants: put %s: %w", orgID, err)
+}
+
+func tenant(row db.Tenant, hosts []string) tenancy.Tenant {
+	t := tenancy.Tenant{
+		OrgID: row.OrgID.String(), Path: row.Path, Slug: row.Slug, OrgKey: row.OrgKey.String,
+		Status: tenancy.Status(row.Status), Parties: row.Parties,
+		Entitlements: row.Entitlements, EntitlementsVersion: row.EntitlementsVersion,
+		Config: row.Config, ConfigVersion: row.ConfigVersion,
+		Hostnames: hosts, CreatedAt: row.CreatedAt, UpdatedAt: row.UpdatedAt,
+	}
+	if row.ParentID.Valid {
+		t.ParentID = row.ParentID.UUID.String()
+	}
+	return t
+}
+
+// Get returns the tenant, or tenancy.ErrNotFound. An id that is no UUID is not found.
+func (s *Store) Get(ctx context.Context, orgID string) (tenancy.Tenant, error) {
+	id, err := uuid.Parse(orgID)
+	if err != nil {
+		return tenancy.Tenant{}, tenancy.ErrNotFound
+	}
+	row, err := s.q.GetTenant(ctx, id)
+	if errors.Is(err, sql.ErrNoRows) {
+		return tenancy.Tenant{}, tenancy.ErrNotFound
+	}
+	if err != nil {
+		return tenancy.Tenant{}, fmt.Errorf("tenants: get %s: %w", orgID, err)
+	}
+	hosts, err := s.q.ListTenantHostnames(ctx, id)
+	if err != nil {
+		return tenancy.Tenant{}, fmt.Errorf("tenants: get %s: %w", orgID, err)
+	}
+	return tenant(row, hosts), nil
+}
+
+// SubtreeIDs returns the org, when it is a tenant here, and every tenant below it, a
+// parent before its children. It fits tenancy.Subtree.
+func (s *Store) SubtreeIDs(ctx context.Context, orgID string) ([]string, error) {
+	label, err := tenancy.OrgLabel(orgID)
+	if err != nil {
+		return nil, nil // no org, nothing below it
+	}
+	rows, err := s.q.ListSubtreeOrgIDs(ctx, label)
+	if err != nil {
+		return nil, fmt.Errorf("tenants: subtree of %s: %w", orgID, err)
+	}
+	ids := make([]string, len(rows))
+	for i, id := range rows {
+		ids[i] = id.String()
+	}
+	return ids, nil
+}
+
+// InSubtree reports whether target is a tenant that is org, or below it. It fits
+// middleware.ScopeChecker.
+func (s *Store) InSubtree(ctx context.Context, org, target string) (bool, error) {
+	label, err := tenancy.OrgLabel(org)
+	id, err2 := uuid.Parse(target)
+	if err != nil || err2 != nil {
+		return false, nil
+	}
+	in, err := s.q.TenantInSubtree(ctx, db.TenantInSubtreeParams{Target: id, Label: label})
+	if err != nil {
+		return false, fmt.Errorf("tenants: is %s below %s: %w", target, org, err)
+	}
+	return in, nil
+}
+
+// Parents returns the parent of every tenant that has one, for authz.Tree.Replace.
+func (s *Store) Parents(ctx context.Context) (map[string]string, error) {
+	rows, err := s.q.ListTenantParents(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("tenants: parents: %w", err)
+	}
+	parents := make(map[string]string, len(rows))
+	for _, row := range rows {
+		parents[row.OrgID.String()] = row.ParentID.UUID.String()
+	}
+	return parents, nil
+}

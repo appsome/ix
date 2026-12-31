@@ -119,6 +119,7 @@ func cmdAdd(ctx context.Context, args []string) error {
 	fs := flag.NewFlagSet("add", flag.ContinueOnError)
 	name := fs.String("name", "", "entity name (for the `entity` generator block)")
 	frontend := fs.Bool("frontend", false, "also scaffold frontend files (for `entity`)")
+	tenant := fs.Bool("tenant", false, "the entity belongs to a tenant (for `entity`; needs the tenancy block)")
 	noHooks := fs.Bool("no-hooks", false, "do not run post_add hooks")
 
 	// Parse flags that may be interspersed with positional block names, so the
@@ -163,6 +164,12 @@ func cmdAdd(ctx context.Context, args []string) error {
 	}
 	if *frontend {
 		params["Frontend"] = true
+	}
+	if *tenant {
+		if !slices.ContainsFunc(manifest.Blocks, func(b registry.InstalledBlock) bool { return b.Name == "tenancy" }) {
+			return fmt.Errorf(`add: --tenant needs the tenancy block: run "ix add tenancy" first`)
+		}
+		params["Tenant"] = true
 	}
 
 	for _, block := range blocks {
