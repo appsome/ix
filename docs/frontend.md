@@ -17,7 +17,7 @@ The admin frontend is **SvelteKit + shadcn-svelte + Houdini**. See
 ```
 web/
 ├── src/lib/ix/                  # thin shared lib (vendored, owned)
-│   ├── gql/                     #   Houdini client + Bearer/X-Tenant auth link
+│   ├── gql/                     #   Houdini client + the auth of the mode (see Auth)
 │   ├── data-table.svelte        #   sortable/filterable/paginated table
 │   ├── crud/                    #   list/show/form primitives over Houdini stores
 │   ├── auth/                    #   login, token store, route guard, tenant switcher
@@ -35,6 +35,21 @@ runtime abstraction in the request path.
 
 ## Auth
 
-JWT in `Authorization: Bearer`, optional `X-Tenant` header for admins scoping a
-request to a Casbin domain (tenant). The token store and route guard live in
-`lib/ix/auth`.
+`frontend.auth` in `ix.yaml` says how the admin signs in:
+
+- `bearer`, the default: a JWT in `localStorage`, sent as `Authorization: Bearer`,
+  with an optional `X-Tenant` header for admins scoping a request to a Casbin
+  domain (tenant). The login page posts to the `login` mutation of `auth-jwt`.
+- `session`: the cookie of the `oidc-bff` block. The browser keeps no token. The
+  login page sends the person to the provider, and every request that can change
+  something carries the CSRF token of the session, which stays in memory.
+
+Either way, the token store and route guard live in `lib/ix/auth`, and
+`lib/ix/api` (`ixFetch`, `ixJson`) calls REST routes of the API, such as
+`/admin/jobs`, with what the mode needs. A file that differs between the modes
+exists twice in the block and goes to the same place.
+
+To change the mode of a project, set `frontend.auth` and run
+`ix upgrade admin-svelte`. A file you edited gets conflict markers where it
+differs from the other mode; `ix doctor` warns while the session mode still has
+the old files, or lacks `oidc-bff`.

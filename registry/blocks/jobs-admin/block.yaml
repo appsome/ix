@@ -5,13 +5,13 @@
 #      (queue stats, tasks-by-state, run/archive/delete), mounted on the API's
 #      chi router behind the same auth middleware as the rest of admin.
 #   2. SvelteKit: a /jobs dashboard page in the admin-svelte shell that consumes
-#      that API with the admin's Bearer/X-Tenant headers.
+#      that API through $lib/ix/api of admin-svelte 0.2.0, in either sign-in mode.
 #
 # Requires both jobs (the queue + inspector) and admin-svelte (the shell the
 # page lives in). It does not embed asynqmon — the dashboard is a page you own,
 # consistent with the rest of the admin.
 name: jobs-admin
-version: 0.2.0
+version: 0.2.1
 category: frontend
 summary: Optional admin dashboard to monitor/manage background jobs (queue stats, retry/archive/delete).
 

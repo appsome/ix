@@ -80,7 +80,100 @@ func TestCheckDestinations(t *testing.T) {
 	}
 }
 
+// installAdmin installs admin-svelte in the given mode into a new project.
+func installAdmin(t *testing.T, auth string) (string, *Manifest, *Lockfile, *Block) {
+	t.Helper()
+	root := t.TempDir()
+	m := DefaultManifest("example.com/acme/widgets", false)
+	m.Frontend.Auth = auth
+	lock := &Lockfile{Version: 1, Blocks: map[string]LockBlock{}}
+	b, err := LoadBlock("admin-svelte")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Install(root, m, lock, b, InstallOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	return root, m, lock, b
+}
+
+func read(t *testing.T, root, name string) string {
+	t.Helper()
+	b, err := os.ReadFile(filepath.Join(root, name))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(b)
+}
+
 const authFile = "web/src/lib/ix/auth.ts"
+
+func TestInstall_AdminModes(t *testing.T) {
+	root, _, lock, _ := installAdmin(t, "")
+	if !strings.Contains(read(t, root, authFile), "localStorage") {
+		t.Error("bearer mode did not get the token in localStorage")
+	}
+	if _, ok := lock.Blocks["admin-svelte"].Files[authFile]; !ok {
+		t.Error("the lock lacks auth.ts")
+	}
+
+	root, _, lock, _ = installAdmin(t, "session")
+	if !strings.Contains(read(t, root, authFile), "loadSession") {
+		t.Error("session mode did not get the session version of auth.ts")
+	}
+	// No file of session mode keeps a token or sends the headers of bearer mode. The
+	// files that both modes share stay as they were, comments included.
+	b, _ := LoadBlock("admin-svelte")
+	for _, f := range b.Files {
+		if f.When != "AuthSession" && f.Src != "lib/api.ts" {
+			continue
+		}
+		dest := f.Dest
+		text := read(t, root, dest)
+		for _, bad := range []string{"localStorage", "sessionStorage", "Authorization", "X-Tenant"} {
+			if strings.Contains(text, bad) {
+				t.Errorf("session mode: %s contains %s", dest, bad)
+			}
+		}
+	}
+	for _, dest := range []string{"web/src/lib/ix/api.ts", "web/src/lib/ix/send.ts"} {
+		if _, ok := lock.Blocks["admin-svelte"].Files[dest]; !ok {
+			t.Errorf("the lock lacks %s", dest)
+		}
+	}
+}
+
+func TestUpgrade_SwitchesMode(t *testing.T) {
+	root, m, lock, b := installAdmin(t, "bearer")
+	m.Frontend.Auth = "session"
+	res, err := Upgrade(root, m, lock, b, UpgradeOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st := fileStatus(res, authFile); st != StatusMerged {
+		t.Errorf("auth.ts: %q, want merged", st)
+	}
+	if !strings.Contains(read(t, root, authFile), "loadSession") {
+		t.Error("the upgrade kept the bearer version")
+	}
+	if !strings.Contains(read(t, root, filepath.Join(baselineDir, authFile)), "loadSession") {
+		t.Error("the baseline is still the bearer version")
+	}
+
+	// A change of the user to the old version is not lost without a word.
+	root, m, lock, b = installAdmin(t, "bearer")
+	replaceInFile(t, filepath.Join(root, authFile), "'ix.token'", "'acme.token'")
+	m.Frontend.Auth = "session"
+	if res, err = Upgrade(root, m, lock, b, UpgradeOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	if st := fileStatus(res, authFile); st != StatusConflict {
+		t.Errorf("edited auth.ts: %q, want conflict", st)
+	}
+	if text := read(t, root, authFile); !strings.Contains(text, "acme.token") || !strings.Contains(text, "<<<<<<<") {
+		t.Errorf("edited auth.ts has no conflict with the change in it:\n%s", text)
+	}
+}
 
 func TestFrontendWarnings(t *testing.T) {
 	bearer := "const TOKEN_KEY = 'ix.token'; localStorage.getItem(TOKEN_KEY);"

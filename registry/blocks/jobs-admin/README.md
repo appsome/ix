@@ -7,7 +7,9 @@ Status: **available**. `ix add jobs-admin` vendors:
 
 - `internal/jobsadmin/handler.go`: the JSON API, mounted at `/admin/jobs` in
   `internal/api/server/server.go`.
-- `web/src/routes/(admin)/jobs/+page.svelte`: the page.
+- `web/src/routes/(admin)/jobs/+page.svelte`: the page. It calls the API through
+  `$lib/ix/api` of `admin-svelte` 0.2.0, in either mode of `frontend.auth`: run
+  `ix upgrade admin-svelte` before `ix upgrade jobs-admin`.
 
 ## Open it to your admins
 

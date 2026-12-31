@@ -2,14 +2,14 @@
   Background jobs dashboard for the admin shell (jobs-admin block).
   Plain SvelteKit you own. Reads the jobs admin JSON API mounted by the Go side
   at /admin/jobs (queues + tasks-by-state, with run/archive/delete actions),
-  authed with the same Bearer/X-Tenant headers as the rest of the admin.
+  through $lib/ix/api, which signs the requests in like the rest of the admin.
 
   The API base is relative; in dev, vite proxies /admin to the API on :8080
   (see vite.config.ts). Adjust JOBS_API if you mount it elsewhere.
 -->
 <script lang="ts">
   import { onMount } from 'svelte';
-  import { getToken, getTenant } from '$lib/ix/auth';
+  import { ixFetch, ixJson } from '$lib/ix/api';
 
   const JOBS_API = '/admin/jobs';
   const STATES = ['active', 'pending', 'scheduled', 'retry', 'archived', 'completed'] as const;
@@ -46,28 +46,17 @@
   let error = '';
   let loading = true;
 
-  function headers(): Record<string, string> {
-    const h: Record<string, string> = { 'content-type': 'application/json' };
-    const t = getToken();
-    if (t) h['Authorization'] = `Bearer ${t}`;
-    const tenant = getTenant();
-    if (tenant) h['X-Tenant'] = tenant;
-    return h;
-  }
-
-  async function api(path: string, method = 'GET'): Promise<Response> {
-    return fetch(`${JOBS_API}${path}`, { method, headers: headers() });
+  function message(e: unknown): string {
+    return e instanceof Error ? e.message : String(e);
   }
 
   async function loadQueues() {
     error = '';
     try {
-      const res = await api('/queues');
-      if (!res.ok) throw new Error(`queues: ${res.status}`);
-      queues = await res.json();
+      queues = await ixJson<QueueStats[]>(`${JOBS_API}/queues`);
       if (!selectedQueue && queues.length) selectedQueue = queues[0].queue;
     } catch (e) {
-      error = e instanceof Error ? e.message : String(e);
+      error = `queues: ${message(e)}`;
     }
   }
 
@@ -75,20 +64,20 @@
     if (!selectedQueue) return;
     error = '';
     try {
-      const res = await api(`/queues/${encodeURIComponent(selectedQueue)}/tasks?state=${state}`);
-      if (!res.ok) throw new Error(`tasks: ${res.status}`);
-      tasks = (await res.json()) ?? [];
+      const path = `${JOBS_API}/queues/${encodeURIComponent(selectedQueue)}/tasks?state=${state}`;
+      tasks = (await ixJson<Task[] | null>(path)) ?? [];
     } catch (e) {
-      error = e instanceof Error ? e.message : String(e);
+      error = `tasks: ${message(e)}`;
     }
   }
 
   async function act(task: Task, verb: 'run' | 'archive' | 'delete') {
-    const base = `/queues/${encodeURIComponent(task.queue)}/tasks/${encodeURIComponent(task.id)}`;
+    const base = `${JOBS_API}/queues/${encodeURIComponent(task.queue)}/tasks/${encodeURIComponent(task.id)}`;
     const [path, method] = verb === 'delete' ? [base, 'DELETE'] : [`${base}/${verb}`, 'POST'];
-    const res = await api(path, method);
-    if (!res.ok && res.status !== 204) {
-      error = `${verb} failed: ${res.status}`;
+    try {
+      await ixFetch(path, { method });
+    } catch (e) {
+      error = `${verb} failed: ${message(e)}`;
       return;
     }
     await Promise.all([loadQueues(), loadTasks()]);
