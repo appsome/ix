@@ -87,7 +87,7 @@ func NewEvent(ctx context.Context, typ, orgID string, data any) (Event, error) {
 		OrgID:       orgID,
 		Actor:       ActorFrom(ctx),
 		Traceparent: TraceparentFrom(ctx),
-		Time:        time.Now().UTC(),
+		Time:        time.Now().UTC().Truncate(time.Microsecond), // what a timestamptz keeps
 		Data:        raw,
 	}
 	if e.Actor == "" {

@@ -36,7 +36,8 @@ patches:
       -- Events of this service, written in the transaction of the change (outbox block).
       -- seq orders them as they are written; published_seq as they are published, and is
       -- the cursor of a replay: a seq can commit after a higher one, a published_seq
-      -- cannot.
+      -- cannot. data is json and not jsonb, which would rewrite it: what is published is
+      -- what was appended, byte for byte.
       CREATE TABLE outbox_events (
           seq           bigserial   PRIMARY KEY,
           id            uuid        NOT NULL UNIQUE,
@@ -46,7 +47,7 @@ patches:
           actor         text        NOT NULL DEFAULT '',
           traceparent   text        NOT NULL DEFAULT '',
           event_time    timestamptz NOT NULL,
-          data          jsonb       NOT NULL,
+          data          json        NOT NULL,
           created_at    timestamptz NOT NULL DEFAULT now(),
           published_at  timestamptz,
           published_seq bigint      UNIQUE

@@ -236,6 +236,43 @@ func TestConsumeSlowHandler(t *testing.T) {
 	}
 }
 
+// An event that waits behind a slow handler is not delivered again meanwhile.
+func TestConsumeEventsThatWait(t *testing.T) {
+	js := connect(t)
+	publishEvents(t, js, "order.paid", 3)
+	calls, _ := consume(t, js, ConsumeOptions{StartFrom: All, AckWait: 300 * time.Millisecond}, func(context.Context, CloudEvent, Delivery) error {
+		time.Sleep(500 * time.Millisecond)
+		return nil
+	})
+	waitFor(t, "3 calls", func() bool { return len(calls()) >= 3 })
+	settle(t, js, "test")
+	time.Sleep(400 * time.Millisecond)
+	for _, c := range calls() {
+		if c.d.Delivered != 1 || len(calls()) != 3 {
+			t.Fatalf("%d calls for 3 events, one of them delivery %d", len(calls()), c.d.Delivered)
+		}
+	}
+}
+
+func TestConsumeMakesAGoneConsumerAgain(t *testing.T) {
+	remake = 20 * time.Millisecond
+	t.Cleanup(func() { remake = 5 * time.Second })
+	js := connect(t)
+	publishEvents(t, js, "order.paid", 1)
+	calls, _ := consume(t, js, ConsumeOptions{StartFrom: All}, ok)
+	waitFor(t, "the first event", func() bool { return len(calls()) == 1 })
+	if err := js.DeleteConsumer(context.Background(), "BILLING_EVENTS", "test"); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, "the consumer again", func() bool {
+		_, err := js.Consumer(context.Background(), "BILLING_EVENTS", "test")
+		return err == nil
+	})
+	publishEvents(t, js, "order.paid", 1)
+	// StartFrom All: the first event comes again too.
+	waitFor(t, "the events after the consumer was gone", func() bool { return len(calls()) == 3 })
+}
+
 func TestConsumeFilters(t *testing.T) {
 	js := connect(t)
 	publishEvents(t, js, "order.paid", 2)

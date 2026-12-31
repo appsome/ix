@@ -22,7 +22,8 @@ change, published in order, and handled once.
 - `events`: `Consume` hands the events of a durable consumer to a handler, with
   retries, a limit of deliveries, and an optional `Inbox` so that a handler sees an
   event once. `NewConsumer` and `Run` are its two halves, for a caller that wants
-  the error of the setup before it starts.
+  the error of the setup before it starts. Every failed delivery is logged, and a
+  consumer that the server lost is made again.
 
 ## v0.8.0
 

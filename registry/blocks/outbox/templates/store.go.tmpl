@@ -37,6 +37,9 @@ var (
 // when tx commits, and never when tx rolls back. There is no way without a
 // transaction, because that is the point.
 func (s *Store) Append(ctx context.Context, tx *sql.Tx, e events.Event) error {
+	if tx == nil {
+		return errors.New("outbox: Append needs the transaction of the change")
+	}
 	if err := e.Validate(); err != nil {
 		return err
 	}
@@ -104,12 +107,14 @@ func (s *Store) RelayBatch(ctx context.Context, limit int, publish func(events.E
 
 	mark, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
 	defer cancel()
-	for _, row := range rows[:published] {
-		last++
-		if err := q.MarkOutboxEventPublished(mark, db.MarkOutboxEventPublishedParams{Seq: row.Seq, PublishedSeq: last}); err != nil {
-			return 0, errors.Join(fmt.Errorf("outbox: relay: mark %s: %w", row.ID, err), publishErr)
-		}
+	seqs := make([]int64, published)
+	for i, row := range rows[:published] {
+		seqs[i] = row.Seq
 	}
+	if n, err := q.MarkOutboxEventsPublished(mark, db.MarkOutboxEventsPublishedParams{After: last, Seqs: seqs}); err != nil || n != int64(published) {
+		return 0, errors.Join(fmt.Errorf("outbox: relay: marked %d of %d events: %w", n, published, err), publishErr)
+	}
+	last += int64(published)
 	if err := q.SetOutboxRelay(mark, last); err != nil {
 		return 0, errors.Join(fmt.Errorf("outbox: relay: %w", err), publishErr)
 	}

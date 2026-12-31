@@ -18,9 +18,12 @@ UPDATE outbox_relay SET published_seq = $1 WHERE id = 1;
 -- name: ListUnpublishedOutboxEvents :many
 SELECT * FROM outbox_events WHERE published_at IS NULL ORDER BY seq LIMIT $1;
 
--- name: MarkOutboxEventPublished :exec
-UPDATE outbox_events SET published_at = now(), published_seq = sqlc.arg('published_seq')::bigint
-WHERE seq = sqlc.arg('seq');
+-- The events get the numbers after sqlc.arg('after'), in the order of seqs.
+-- name: MarkOutboxEventsPublished :execrows
+UPDATE outbox_events
+SET published_at = now(),
+    published_seq = sqlc.arg('after')::bigint + array_position(sqlc.arg('seqs')::bigint[], seq)
+WHERE seq = ANY(sqlc.arg('seqs')::bigint[]);
 
 -- name: ListPublishedOutboxEvents :many
 SELECT * FROM outbox_events

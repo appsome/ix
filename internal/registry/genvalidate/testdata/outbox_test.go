@@ -61,7 +61,11 @@ func record(t *testing.T, s *Store, org string) events.Event {
 	if err != nil {
 		t.Fatal(err)
 	}
-	e, err := s.AppendNew(events.WithActor(ctx, "user:1"), tx, "thing.made", org, map[string]string{"name": "a"})
+	// The keys are not in the order of the alphabet: the table must not sort them.
+	e, err := s.AppendNew(events.WithActor(ctx, "user:1"), tx, "thing.made", org, struct {
+		Name string `json:"name"`
+		ID   int    `json:"id"`
+	}{"a", 1})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -101,6 +105,9 @@ func TestAppendFollowsTheTransaction(t *testing.T) {
 	}
 	if err := s.Append(ctx, tx, e); err == nil {
 		t.Error("the same event is accepted twice")
+	}
+	if err := s.Append(ctx, nil, e); err == nil {
+		t.Error("an event without a transaction is accepted")
 	}
 }
 
@@ -211,6 +218,27 @@ func TestRelayStopsAtTheEventThatFails(t *testing.T) {
 	if waiting, _, _ := s.Unpublished(ctx); waiting != 0 {
 		t.Errorf("%d wait after it", waiting)
 	}
+
+	// A row that goes away while its batch is published takes no number with it.
+	record(t, s, "org1")
+	record(t, s, "org1")
+	deleted := false
+	if n, err := s.RelayBatch(ctx, 10, func(e events.Event) error {
+		if !deleted {
+			deleted = true
+			_, err := s.db.Exec("DELETE FROM outbox_events WHERE id = $1", e.ID)
+			return err
+		}
+		return nil
+	}); n != 0 || err == nil {
+		t.Errorf("a batch that lost a row: %d (%v)", n, err)
+	}
+	if n, err := s.RelayBatch(ctx, 10, sent); n != 1 || err != nil {
+		t.Errorf("the batch again: %d (%v)", n, err)
+	}
+	if n := count(t, s, "SELECT max(published_seq) - count(*) FROM outbox_events"); n != 0 {
+		t.Errorf("the numbers have %d gaps", n)
+	}
 }
 
 func TestListPublishedAndPurge(t *testing.T) {
@@ -235,7 +263,7 @@ func TestListPublishedAndPurge(t *testing.T) {
 		t.Fatalf("all: %+v", all)
 	}
 	if got := all[0].Event; got.ID != first.ID || got.Type != "thing.made" || got.OrgID != "a" || got.Actor != "user:1" ||
-		string(got.Data) != `{"name": "a"}` || !got.Time.Equal(first.Time.Truncate(time.Microsecond)) {
+		string(got.Data) != `{"name":"a","id":1}` || !got.Time.Equal(first.Time) {
 		t.Errorf("the event came back as %+v, of %+v", got, first)
 	}
 	if got := list([]string{"a"}, 1, 10); len(got) != 1 || got[0].Seq != 3 {
@@ -343,7 +371,7 @@ func TestStartChecksTheEnvironment(t *testing.T) {
 	quiet.Close()
 
 	t.Setenv("NATS_URL", "nats://127.0.0.1:1")
-	for _, env := range [][2]string{{"EVENTS_PRODUCT", "My App"}, {"EVENTS_MAX_AGE", "a week"}, {"OUTBOX_RETENTION", "-1h"}} {
+	for _, env := range [][2]string{{"EVENTS_PRODUCT", "My App"}, {"EVENTS_MAX_AGE", "a week"}, {"EVENTS_MAX_AGE", "0"}, {"OUTBOX_RETENTION", "-1h"}} {
 		t.Setenv("EVENTS_PRODUCT", "widgets")
 		t.Setenv(env[0], env[1])
 		if _, err := Start(ctx, nil); err == nil || !strings.Contains(err.Error(), env[0]) {

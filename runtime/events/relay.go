@@ -58,9 +58,6 @@ type RelayOptions struct {
 	JetStream jetstream.JetStream // required
 	Batch     int                 // events of one round; 0 is 100
 	Interval  time.Duration       // wait when there is nothing to do; 0 is 1 second
-	// Wake, when set, ends that wait: a signal that new events exist, from LISTEN for
-	// example. A full channel is no problem.
-	Wake <-chan struct{}
 	// OnError hears every failed round. nil logs it.
 	OnError func(error)
 }
@@ -94,7 +91,7 @@ func NewRelay(o RelayOptions) (*Relay, error) {
 // run it: the lock of the Source lets one round run at a time.
 //
 // A round publishes a batch; a full batch is followed by the next at once, otherwise
-// Run waits for Wake or Interval. After an error it waits 1 second, then twice as long
+// Run waits for Interval. After an error it waits 1 second, then twice as long
 // after each further error, up to 30 seconds. An event can reach the stream twice when
 // the process ends between its publish and the commit of the round; the stream drops
 // the second within its duplicate window, after that consumers see it twice.
@@ -113,12 +110,12 @@ func (r *Relay) Run(ctx context.Context) error {
 			publishErrors.Inc()
 			r.o.OnError(err)
 			backoff = min(max(2*backoff, time.Second), 30*time.Second)
-			sleep(ctx, backoff, nil)
+			sleep(ctx, backoff)
 		case err == nil && n >= r.o.Batch:
 			backoff = 0
 		default:
 			backoff = 0
-			sleep(ctx, r.o.Interval, r.o.Wake)
+			sleep(ctx, r.o.Interval)
 		}
 	}
 	return nil
@@ -159,13 +156,12 @@ func (r *Relay) updateStats(ctx context.Context) {
 	oldestUnpublished.Set(oldest.Seconds())
 }
 
-// sleep waits for d, a signal on wake, or the end of ctx.
-func sleep(ctx context.Context, d time.Duration, wake <-chan struct{}) {
+// sleep waits for d, or the end of ctx.
+func sleep(ctx context.Context, d time.Duration) {
 	t := time.NewTimer(d)
 	defer t.Stop()
 	select {
 	case <-ctx.Done():
 	case <-t.C:
-	case <-wake:
 	}
 }

@@ -186,17 +186,6 @@ func TestRelaySurvivesNATS(t *testing.T) {
 	checkStream(t, js, src, 100)
 }
 
-func TestRelayWakes(t *testing.T) {
-	js := connect(t)
-	src := &outbox{}
-	wake := make(chan struct{}, 1)
-	relay(t, js, RelayOptions{Source: src, Interval: time.Hour, Wake: wake})
-	time.Sleep(50 * time.Millisecond) // the first round found nothing
-	src.add(1)
-	wake <- struct{}{}
-	waitFor(t, "the event after the signal", func() bool { return src.published() == 1 })
-}
-
 func TestNewRelay(t *testing.T) {
 	js := connect(t)
 	for _, o := range []RelayOptions{

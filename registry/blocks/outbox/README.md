@@ -30,6 +30,7 @@ the request, or from `events.WithActor`. The data is a JSON object of at most 51
 The event is published as a [CloudEvent](https://cloudevents.io) on the subject
 `<product>.<type>.<org>`, such as `billing.invoice.paid.org_1`, so a consumer can
 filter by type and by org. The org is a subject token: letters, digits, `_` and `-`.
+The data is published byte for byte as it was appended.
 
 ## Configuration
 
@@ -38,7 +39,7 @@ filter by type and by org. The org is a subject token: letters, digits, `_` and 
 | `NATS_URL`, `NATS_CREDS`, … | the NATS, with JetStream; all variables are in the README of the `pubsub` block. Without `NATS_URL` events are recorded, and published when a process has it |
 | `EVENTS_PRODUCT` | first token of the subjects and name of the source, such as `billing`: 2 to 16 lower-case letters and digits. Required with `NATS_URL`. Do not change it later |
 | `EVENTS_STREAM` | name of the stream; the product in capitals and `_EVENTS` by default |
-| `EVENTS_MAX_AGE` | how long the stream keeps an event; `168h` by default |
+| `EVENTS_MAX_AGE` | how long the stream keeps an event; `168h` by default. `0` is refused |
 | `EVENTS_REPLICAS` | copies of the stream; `1` by default, `3` on a cluster |
 | `EVENTS_MANAGE_STREAM` | `false` when the stream is made elsewhere and this account may not change it: then the stream is only checked |
 | `OUTBOX_RETENTION` | how long a published event stays in the table, for `ListPublished`; `720h` by default, `0` keeps it |
@@ -73,8 +74,13 @@ err := domainEvents.Subscribe("BILLING_EVENTS", "console-invoices", []string{"bi
 
 The handler runs in a transaction that also notes the event as handled, so what it
 writes through `TxFrom` happens once, however often the event is delivered. What it
-does elsewhere (a call to another service) can happen twice. An error delivers the
-event again after 1s, 5s, 30s and then every 2m; after 10 deliveries it is logged and
-dropped. `events.ErrSkip` drops it at once. A new durable name starts with the events
-that arrive from then on. For other options, such as more than one
+does elsewhere (a call to another service) can happen twice. An error is logged and
+delivers the event again after 1s, 5s, 30s and then every 2m; after 100 deliveries,
+about three hours, it is logged and dropped. `events.ErrSkip` drops it at once. A new
+durable name starts with the events that arrive from then on.
+
+One process handles its events in the order of the stream, except for one that is
+delivered again. Replicas that use the same durable name share the events and handle
+theirs at the same time, so with more than one replica a handler must not count on
+the order: `invoice.paid` can be handled before `invoice.created`. For other options, such as more than one
 event at a time, use `events.NewConsumer` with `Inbox: domainEvents.Store`.

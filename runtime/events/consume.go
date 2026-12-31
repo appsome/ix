@@ -54,13 +54,15 @@ type ConsumeOptions struct {
 	// same name share the events.
 	Durable string
 	Filters []string // subjects; none is every event of the stream
-	// Concurrency is how many events are handled at once; 0 is 1. With 1 events are
-	// handled in the order of the stream, except that one delivered again comes after
-	// those that arrived meanwhile.
+	// Concurrency is how many events one process handles at once; 0 is 1. With 1 a
+	// process handles its events in the order of the stream, except that one delivered
+	// again comes after those that arrived meanwhile. Processes that share the durable
+	// name share the events, and handle theirs at the same time: there is no order
+	// between them.
 	Concurrency int
 	AckWait     time.Duration   // time to handle one event before it is delivered again; 0 is 30 seconds
 	Backoff     []time.Duration // waits after the 1st, 2nd… failure, the last for the rest; nil is 1s, 5s, 30s, 2m
-	MaxDeliver  int             // deliveries before OnDead; 0 is 10
+	MaxDeliver  int             // deliveries before OnDead; 0 is 100, about three hours with the default Backoff
 	// OnDead hears an event that cannot be decoded, or that failed MaxDeliver times. The
 	// event is not delivered again. nil logs it.
 	OnDead    func(ctx context.Context, raw []byte, headers nats.Header, err error)
@@ -98,7 +100,7 @@ func NewConsumer(ctx context.Context, o ConsumeOptions, h Handler) (*Consumer, e
 	if len(o.Backoff) == 0 {
 		o.Backoff = []time.Duration{time.Second, 5 * time.Second, 30 * time.Second, 2 * time.Minute}
 	}
-	o.MaxDeliver = cmp.Or(o.MaxDeliver, 10)
+	o.MaxDeliver = cmp.Or(o.MaxDeliver, 100)
 	if o.OnDead == nil {
 		o.OnDead = func(_ context.Context, raw []byte, _ nats.Header, err error) {
 			log.Printf("events: %s drops an event: %v (%.200s)", o.Durable, err, raw)
@@ -117,35 +119,64 @@ func NewConsumer(ctx context.Context, o ConsumeOptions, h Handler) (*Consumer, e
 //
 // The context of the handler carries the actor and the traceparent of the event, so an
 // event that the handler records continues them. While the handler runs, JetStream is
-// told so every third of AckWait. A panic in the handler counts as an error.
+// told so every third of AckWait. A panic in the handler counts as an error, and every
+// error is logged.
+//
+// When the server loses the consumer, as when somebody deletes it or its stream, Run
+// makes it again from the options: with StartFrom New the events until then are not
+// delivered.
 func (r *Consumer) Run(ctx context.Context) error {
 	o := r.o
 	// The handlers outlive ctx by up to AckWait.
 	hctx, stopHandlers := context.WithCancel(context.WithoutCancel(ctx))
 	defer stopHandlers()
 	c := &consuming{o: o, h: r.h, ctx: hctx, slots: make(chan struct{}, o.Concurrency)}
-	cc, err := r.consumer.Consume(c.receive, jetstream.ConsumeErrHandler(func(_ jetstream.ConsumeContext, err error) {
-		if ctx.Err() == nil && !errors.Is(err, jetstream.ErrNoHeartbeat) {
-			log.Printf("events: %s: %v", o.Durable, err)
+	for consumer := r.consumer; ; {
+		// Take no more events than are handled at once: the time of AckWait runs for
+		// an event that waits in this process, and it would be delivered again.
+		cc, err := consumer.Consume(c.receive, jetstream.PullMaxMessages(o.Concurrency), jetstream.ConsumeErrHandler(func(_ jetstream.ConsumeContext, err error) {
+			if ctx.Err() == nil && !errors.Is(err, jetstream.ErrNoHeartbeat) {
+				log.Printf("events: %s: %v", o.Durable, err)
+			}
+		}))
+		if err != nil {
+			return fmt.Errorf("events: consume with %s: %w", o.Durable, withLastError(o.JetStream, err))
 		}
-	}))
-	if err != nil {
-		return fmt.Errorf("events: consume with %s: %w", o.Durable, withLastError(o.JetStream, err))
+		select {
+		case <-ctx.Done():
+			cc.Stop()
+		case <-cc.Closed(): // the consumer is gone
+		}
+		for consumer = nil; consumer == nil && ctx.Err() == nil; {
+			select {
+			case <-ctx.Done():
+			case <-time.After(remake):
+				if consumer, err = ensureConsumer(ctx, o); err != nil {
+					log.Printf("%v", err)
+				} else {
+					log.Printf("events: the consumer %s of %s was gone and is made again", o.Durable, o.Stream)
+				}
+			}
+		}
+		if consumer != nil {
+			continue
+		}
+		done := make(chan struct{})
+		go func() {
+			<-cc.Closed() // no message is received after this, so Wait cannot race an Add
+			c.running.Wait()
+			close(done)
+		}()
+		select {
+		case <-done:
+		case <-time.After(o.AckWait):
+		}
+		return nil
 	}
-	<-ctx.Done()
-	cc.Stop()
-	done := make(chan struct{})
-	go func() {
-		<-cc.Closed() // no message is received after this, so Wait cannot race an Add
-		c.running.Wait()
-		close(done)
-	}()
-	select {
-	case <-done:
-	case <-time.After(o.AckWait):
-	}
-	return nil
 }
+
+// remake is the wait before a consumer that is gone is made again.
+var remake = 5 * time.Second
 
 func ensureConsumer(ctx context.Context, o ConsumeOptions) (jetstream.Consumer, error) {
 	cfg := jetstream.ConsumerConfig{
@@ -219,7 +250,9 @@ func (c *consuming) handle(msg jetstream.Msg) {
 		c.o.OnDead(ctx, msg.Data(), msg.Headers(), fmt.Errorf("delivered %d times: %w", d.Delivered, err))
 		_ = msg.Term()
 	default:
-		_ = msg.NakWithDelay(c.o.Backoff[min(d.Delivered, len(c.o.Backoff))-1])
+		wait := c.o.Backoff[min(d.Delivered, len(c.o.Backoff))-1]
+		log.Printf("events: %s: delivery %d of %d of the event %s failed, the next in %s: %v", c.o.Durable, d.Delivered, c.o.MaxDeliver, e.ID, wait, err)
+		_ = msg.NakWithDelay(wait)
 	}
 }
 

@@ -36,7 +36,7 @@ type Events struct {
 //	NATS_URL              the NATS to publish to; without it events are only recorded
 //	EVENTS_PRODUCT        first token of the subjects, such as billing; required with NATS_URL
 //	EVENTS_STREAM         name of the stream; default is the product in capitals + _EVENTS
-//	EVENTS_MAX_AGE        how long the stream keeps an event; default 168h
+//	EVENTS_MAX_AGE        how long the stream keeps an event; default 168h, never 0
 //	EVENTS_REPLICAS       copies of the stream on a cluster; default 1
 //	EVENTS_MANAGE_STREAM  false when the stream is made elsewhere: then it is only checked
 //	OUTBOX_RETENTION      how long a published event stays in the table; default 720h, 0 is always
@@ -55,6 +55,9 @@ func Start(ctx context.Context, database *sql.DB) (*Events, error) {
 		return nil, fmt.Errorf("outbox: EVENTS_PRODUCT is %q: set the first token of the subjects, 2 to 16 lower-case letters and digits, such as billing", product)
 	}
 	maxAge, err1 := envDuration("EVENTS_MAX_AGE", 7*24*time.Hour)
+	if err1 == nil && maxAge == 0 {
+		err1 = errors.New("outbox: EVENTS_MAX_AGE is 0: a stream that keeps every event is not offered, set an age such as 168h")
+	}
 	keep, err2 := envDuration("OUTBOX_RETENTION", 30*24*time.Hour)
 	keepInbox, err3 := envDuration("INBOX_RETENTION", 30*24*time.Hour)
 	if err := errors.Join(err1, err2, err3); err != nil {

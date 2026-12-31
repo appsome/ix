@@ -157,7 +157,8 @@ func TestNewEvent(t *testing.T) {
 	if e.Actor != "user:support" || e.Traceparent != TraceparentFrom(ctx) || string(e.Data) != `{"cents":1200}` {
 		t.Errorf("event %+v", e)
 	}
-	if e.Time.Location() != time.UTC || e.Time.Before(before.Add(-time.Second)) {
+	// No part of a microsecond: a timestamptz would round it, and the row would differ.
+	if e.Time.Location() != time.UTC || e.Time.Before(before.Add(-time.Second)) || e.Time.Nanosecond()%1000 != 0 {
 		t.Errorf("time %v", e.Time)
 	}
 
