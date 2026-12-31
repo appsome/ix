@@ -520,6 +520,10 @@ func cmdDoctor(ctx context.Context, args []string) error {
 		}
 	}
 
+	for _, w := range registry.FrontendWarnings(root, manifest) {
+		logf("  ! %s", w)
+	}
+
 	// Working-tree drift against the lock's pristine-render hashes.
 	clean, edited := 0, 0
 	for _, d := range registry.CheckDrift(root, lock) {

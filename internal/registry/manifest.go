@@ -35,6 +35,9 @@ type FrontendConfig struct {
 	Framework string `yaml:"framework"` // sveltekit
 	UI        string `yaml:"ui"`        // shadcn-svelte
 	GraphQL   string `yaml:"graphql"`   // houdini
+	// Auth is how the admin front end signs in: bearer (a token in the browser, the
+	// default when empty) or session (the cookie of the oidc-bff block).
+	Auth string `yaml:"auth,omitempty"`
 }
 
 // InstalledBlock is one entry in Manifest.Blocks. Resolved version + file

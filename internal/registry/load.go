@@ -39,7 +39,29 @@ func LoadBlock(name string) (*Block, error) {
 	if b.Name == "" {
 		b.Name = name
 	}
+	if err := checkDestinations(&b); err != nil {
+		return nil, fmt.Errorf("registry: block %q: %w", name, err)
+	}
 	return &b, nil
+}
+
+// exclusive pairs the variables of which exactly one is true, so that two files of a
+// block can go to one destination when they depend on the two sides of a pair.
+var exclusive = map[string]string{"AuthSession": "AuthBearer", "AuthBearer": "AuthSession"}
+
+// checkDestinations refuses a block in which two files can go to one destination at
+// once.
+func checkDestinations(b *Block) error {
+	whens := map[string][]string{}
+	for _, f := range b.Files {
+		for _, w := range whens[f.Dest] {
+			if f.When == "" || exclusive[f.When] != w {
+				return fmt.Errorf("%s and another file can both go to %s", f.Src, f.Dest)
+			}
+		}
+		whens[f.Dest] = append(whens[f.Dest], f.When)
+	}
+	return nil
 }
 
 // BlockTemplate reads a raw template file (src relative to the block's

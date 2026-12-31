@@ -47,6 +47,9 @@ func LoadManifest(root string) (*Manifest, error) {
 	if err := yaml.Unmarshal(data, &m); err != nil {
 		return nil, fmt.Errorf("registry: parse manifest: %w", err)
 	}
+	if a := m.Frontend.Auth; a != "" && a != "bearer" && a != "session" {
+		return nil, fmt.Errorf("registry: %s: frontend.auth is %q, and can be bearer or session", ManifestFile, a)
+	}
 	return &m, nil
 }
 
