@@ -42,7 +42,12 @@ func New(database *sql.DB) *Server {
 	gql := handler.NewDefaultServer(generated.NewExecutableSchema(generated.Config{
 		Resolvers: resolver.New(database),
 	}))
-	r.Handle("/query", gql)
+	// Blocks wrap the GraphQL endpoint at the anchor below, e.g. oidc-bff with the
+	// session of the caller.
+	var query http.Handler = gql
+	// ix:query
+
+	r.Handle("/query", query)
 	r.Get("/", playground.Handler("{{.Module}}", "/query"))
 
 	return &Server{handler: r}

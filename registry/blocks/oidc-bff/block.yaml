@@ -1,0 +1,69 @@
+# Runtime-glue block (docs/DESIGN.md §6).
+#
+# The login and the sessions are imported from github.com/appsome/ix/runtime/oidc and
+# .../runtime/session (the hybrid model's "imported" half). This block vendors only the
+# project glue: the wiring from the environment and the database, and the hook that
+# decides who may sign in. "bff" is backend for frontend: the server keeps the tokens
+# of the provider, and the browser gets a cookie.
+name: oidc-bff
+version: 0.1.0
+category: runtime-glue
+summary: Sign-in with an OpenID Connect provider, server-side sessions, CSRF protection.
+
+requires:
+  - core-schema
+  - graphql-server
+
+runtime:
+  module: github.com/appsome/ix/runtime
+  version: v0.8.0
+  packages: [oidc, session]
+
+vars:
+  - { name: Module, from: module }
+
+files:
+  - { src: wire.go.tmpl,  dest: internal/authn/wire.go }
+  # Who may sign in, and what the session remembers. Yours after the first render.
+  - { src: hooks.go.tmpl, dest: internal/authn/hooks.go, once: true }
+
+patches:
+  # The table of the sessions, the same as session.Schema.
+  - file: internal/datastore/schema.sql
+    anchor: 'CREATE SCHEMA IF NOT EXISTS "public";'
+    present: "CREATE TABLE auth_sessions"
+    insert: |
+      -- Who is signed in (oidc-bff block).
+      CREATE TABLE auth_sessions (
+          id_hash       bytea       PRIMARY KEY,
+          subject       text        NOT NULL,
+          data          jsonb       NOT NULL,
+          csrf_token    text        NOT NULL,
+          auth_time     timestamptz NOT NULL,
+          expires_at    timestamptz NOT NULL,
+          ends_at       timestamptz NOT NULL,
+          secret        bytea,
+          check_at      timestamptz NOT NULL,
+          failing_since timestamptz
+      );
+      CREATE INDEX auth_sessions_subject ON auth_sessions (subject);
+      CREATE INDEX auth_sessions_expires_at ON auth_sessions (expires_at);
+  # Both anchors are in internal/api/server/server.go since graphql-server 0.3.0.
+  - file: internal/api/server/server.go
+    anchor: "// ix:routes"
+    present: "authn.MustNew("
+    imports:
+      - "{{.Module}}/internal/authn"
+    insert: |
+      login := authn.MustNew(database)
+      r.Handle("/auth/*", login)
+  - file: internal/api/server/server.go
+    anchor: "// ix:query"
+    present: "login.Protect("
+    insert: |
+      query = login.Protect(query)
+
+hooks:
+  post_add:
+    - "go mod tidy"
+    - "echo 'Next: run `ix migrate new auth_sessions` and `ix generate`, then set OIDC_ISSUER, OIDC_CLIENT_ID, OIDC_CLIENT_SECRET, OIDC_REDIRECT_URL and SESSION_ENC_KEY (see the README of the block). Decide in internal/authn/hooks.go who may sign in. If a patch reported a missing anchor, run `ix upgrade graphql-server`, then `ix add oidc-bff` again.'"
