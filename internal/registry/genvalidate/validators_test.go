@@ -243,23 +243,29 @@ func TestValidate_GenerateAndBuild(t *testing.T) {
 		"internal/jobs/backend_test.go":     jobsTest,
 		"internal/jobsadmin/api_test.go":    jobsAdminTest,
 		"internal/api/server/jobs_test.go":  jobsClosedTest,
-		"internal/outbox/outbox_test.go":    outboxTest(t),
+		"internal/outbox/outbox_test.go":    testdataFile(t, "outbox_test.go"),
+		"internal/tenants/tenants_test.go":  testdataFile(t, "tenants_test.go"),
 	} {
 		if err := os.WriteFile(filepath.Join(p.root, path), []byte(src), 0o644); err != nil {
 			t.Fatal(err)
 		}
 	}
 	// -mod=mod: natstest needs a server that the project itself does not.
-	if out, err := runTool(p.root, "go", "test", "-mod=mod", "./internal/authz/", "./internal/auth/", "./cmd/admin-cli/", "./internal/pubsub/", "./internal/jobs/", "./internal/jobsadmin/", "./internal/outbox/", "./internal/api/server/"); err != nil {
+	if out, err := runTool(p.root, "go", "test", "-mod=mod", "./internal/authz/", "./internal/auth/", "./cmd/admin-cli/", "./internal/pubsub/", "./internal/jobs/", "./internal/jobsadmin/", "./internal/outbox/", "./internal/tenants/", "./internal/api/server/"); err != nil {
 		t.Errorf("tests failed on the generated project:\n%s", out)
 	}
 }
 
-// The outbox follows the transaction, two relays publish each event once and in
-// order, and a handler runs once. It is a file because it has raw strings. Most of it
-// needs a database: IX_TEST_DSN.
-func outboxTest(t *testing.T) string {
-	src, err := os.ReadFile("testdata/outbox_test.go")
+// The tests of the outbox and of the tenants are files, because they have raw strings.
+// Most of them need a database: IX_TEST_DSN.
+//
+// outbox_test.go: the outbox follows the transaction, two relays publish each event
+// once and in order, and a handler runs once.
+//
+// tenants_test.go: the rules of a put, the tree, and an entity made with --tenant that
+// shows a request the rows of its orgs and no others.
+func testdataFile(t *testing.T, name string) string {
+	src, err := os.ReadFile(filepath.Join("testdata", name))
 	if err != nil {
 		t.Fatal(err)
 	}

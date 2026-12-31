@@ -1,0 +1,74 @@
+# Runtime-glue block (docs/DESIGN.md §6).
+#
+# The tenants that a platform pushes to this service: a table that mirrors them, a
+# store with the rules of a put, and the scope of a request. The types, the rules of a
+# path and the scoper are imported from github.com/appsome/ix/runtime/tenancy; this
+# block vendors the tables, their sqlc queries and the store.
+name: tenancy
+version: 0.1.0
+category: runtime-glue
+summary: Tenants pushed by a platform, the tree of orgs, and the orgs a request may see.
+
+requires:
+  - core-schema
+  - graphql-server
+
+runtime:
+  module: github.com/appsome/ix/runtime
+  version: v0.10.0
+  packages: [tenancy, auth]
+
+vars:
+  - { name: Module, from: module }
+
+files:
+  - { src: tenants.sql,      dest: internal/datastore/queries/tenants.sql, raw: true }
+  - { src: store.go.tmpl,    dest: internal/tenants/store.go }
+  - { src: tenancy.graphqls, dest: internal/api/schema/tenancy.graphqls, raw: true }
+
+patches:
+  - file: internal/datastore/schema.sql
+    anchor: 'CREATE SCHEMA IF NOT EXISTS "public";'
+    present: "CREATE TABLE tenants"
+    insert: |
+      -- The tenants of this service, as the platform sent them (tenancy block). The tree
+      -- is parent_id, which has no foreign key: a child can arrive before its parent, or
+      -- without it. path is the labels of the orgs from the root to the tenant, joined
+      -- by dots, as the platform sent it with this tenant; a label is the id of an org
+      -- as 32 hex digits. version is that of the document stored last.
+      CREATE TABLE tenants (
+          org_id               uuid        PRIMARY KEY,
+          parent_id            uuid,
+          path                 text        NOT NULL,
+          slug                 text        NOT NULL UNIQUE,
+          org_key              text        UNIQUE,
+          status               text        NOT NULL DEFAULT 'active'
+              CHECK (status IN ('active', 'suspended', 'cancelled', 'purging', 'purged')),
+          parties              jsonb       NOT NULL DEFAULT '[]',
+          entitlements         jsonb       NOT NULL DEFAULT '{}',
+          entitlements_version bigint      NOT NULL DEFAULT 0,
+          config               jsonb       NOT NULL DEFAULT '{}',
+          config_version       bigint      NOT NULL DEFAULT 0,
+          version              bigint      NOT NULL DEFAULT 0,
+          created_at           timestamptz NOT NULL DEFAULT now(),
+          updated_at           timestamptz NOT NULL DEFAULT now()
+      );
+      CREATE TABLE tenant_hostnames (
+          hostname text PRIMARY KEY,
+          org_id   uuid NOT NULL REFERENCES tenants (org_id) ON DELETE CASCADE
+      );
+      CREATE INDEX tenant_hostnames_org_id ON tenant_hostnames (org_id);
+      CREATE INDEX tenants_parent_id ON tenants (parent_id);
+  # One lookup of the orgs below the caller for a request, however many resolvers ask.
+  - file: internal/api/server/server.go
+    anchor: "// ix:query"
+    present: "tenancy.Memo("
+    imports:
+      - "github.com/appsome/ix/runtime/tenancy"
+    insert: |
+      query = tenancy.Memo(query)
+
+hooks:
+  post_add:
+    - "go mod tidy"
+    - "echo 'Next: run `ix migrate new tenants` and `ix generate`. Entities that belong to a tenant: `ix add entity --name <name> --tenant` (see the README of the block). In a project made with graphql-server before 0.3.1, run `ix upgrade graphql-server` first: it binds the scalar UUID, and has the anchor of the patch.'"

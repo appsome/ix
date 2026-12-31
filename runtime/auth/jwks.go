@@ -322,7 +322,7 @@ func (v *JWKSVerifier) principal(claims jwt.MapClaims) (*Principal, error) {
 func (v *JWKSVerifier) readOrg(claims jwt.MapClaims, p *Principal) error {
 	if org, ok := claims["org"]; ok {
 		s, _ := org.(string)
-		id, err := parseOrgID(s)
+		id, err := CanonicalOrgID(s)
 		if err != nil {
 			return invalidToken("org is not a UUID")
 		}
@@ -343,9 +343,10 @@ func (v *JWKSVerifier) readOrg(claims jwt.MapClaims, p *Principal) error {
 	return nil
 }
 
-// parseOrgID accepts the hyphenated form in any case and returns it in lower
-// case, so that ids compare as strings.
-func parseOrgID(s string) (string, error) {
+// CanonicalOrgID returns the id of an org in the form in which ids are stored and
+// compared as strings: a UUID with hyphens, in lower case. It accepts that form in
+// any case, and no other.
+func CanonicalOrgID(s string) (string, error) {
 	id, err := uuid.Parse(s)
 	if err != nil || len(s) != uuidLength {
 		return "", errors.New("not a UUID")

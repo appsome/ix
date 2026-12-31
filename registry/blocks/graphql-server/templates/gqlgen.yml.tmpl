@@ -25,3 +25,7 @@ autobind:
 models:
   ID:
     model: github.com/99designs/gqlgen/graphql.Int64
+  # For a schema that declares the scalar UUID, as the tenancy block does: without
+  # this a uuid.UUID field of a db struct does not bind, and gets a resolver.
+  UUID:
+    model: github.com/99designs/gqlgen/graphql.UUID

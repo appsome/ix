@@ -81,6 +81,7 @@ ix/
 │   ├── middleware/             #   chi auth/authz/audit middleware
 │   ├── natsx/                  #   NATS connection + natstest, a server for tests
 │   ├── events/                 #   domain events: envelope, outbox relay, durable consumers
+│   ├── tenancy/                #   tenants of a platform: rules of a tenant, orgs a request may see
 │   ├── pubsub/                 #   in-proc broker + Postgres NOTIFY, Redis and NATS drivers
 │   ├── metric/                 #   Prometheus helpers + error registry
 │   └── util/                   #   env, sql null helpers, parse, rand, password
@@ -269,7 +270,7 @@ block's `runtime.version` advances.
 |-------|----------|-------------------|
 | `core-schema` | codegen | The pipeline spine: `schema.sql`, `sqlc.yaml`, `atlas.hcl`, generate/migrate scripts. PostGIS optional. |
 | `graphql-server` | codegen | chi server + gqlgen scaffold + connection/filter/pagination helpers. |
-| `entity` (generator) | generator | `ix add entity --name foo` scaffolds a full vertical slice (queries + repository + graphqls + resolver, optionally frontend). |
+| `entity` (generator) | generator | `ix add entity --name foo` scaffolds a full vertical slice (queries + repository + graphqls + resolver, optionally frontend). With `--tenant` the rows belong to a tenant, and every query stays within the orgs of the request. |
 | `authz` | runtime-glue | Casbin model + seed + watcher wiring; logic in `runtime/authz`. |
 | `auth-jwt` | runtime-glue | JWT issue/validate + claims; logic in `runtime/auth`. |
 | `oidc-bff` | runtime-glue | Sign-in with an OpenID Connect provider, server-side sessions, CSRF protection; logic in `runtime/oidc` and `runtime/session`. |
@@ -277,6 +278,7 @@ block's `runtime.version` advances.
 | `metrics` | runtime-glue | Prometheus endpoint + error registry; logic in `runtime/metric`. |
 | `jobs` | runtime-glue | Background task queue on Redis (Asynq) or NATS JetStream + worker binary; logic in `runtime/jobs`. |
 | `outbox` | runtime-glue | Domain events written in the caller's transaction, relayed to NATS JetStream in order, consumed once; logic in `runtime/events`. |
+| `tenancy` | runtime-glue | Tenants pushed by a platform, the tree of orgs, and the orgs a request may see; logic in `runtime/tenancy`. |
 | `jobs-admin` | frontend | Optional dashboard to monitor/manage background jobs. |
 | `admin-cli` | infra | user/role/policy management CLI. |
 | `docker` | infra | multi-service Dockerfiles + air hot-reload. |

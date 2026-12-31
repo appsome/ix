@@ -89,7 +89,7 @@ func (s *Signer) Sign(req SignRequest) (string, *Principal, error) {
 		return "", nil, fmt.Errorf("auth: unknown org scope %q", req.OrgScope)
 	}
 	if req.OrgID != "" {
-		id, err := parseOrgID(req.OrgID)
+		id, err := CanonicalOrgID(req.OrgID)
 		if err != nil {
 			return "", nil, fmt.Errorf("auth: org %q is not a UUID", req.OrgID)
 		}

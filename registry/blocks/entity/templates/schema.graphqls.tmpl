@@ -4,6 +4,10 @@
 
 type {{.NamePascal}} {
   id: ID!
+{{- if .Tenant}}
+  "The org the {{.NameCamel}} belongs to."
+  orgId: UUID!
+{{- end}}
   name: String!
 }
 
@@ -30,7 +34,12 @@ extend type Query {
 }
 
 extend type Mutation {
+{{- if .Tenant}}
+  "orgId is an org below the caller's; without it the {{.NameCamel}} goes to the caller's own org."
+  create{{.NamePascal}}(name: String!, orgId: UUID): {{.NamePascal}}!
+{{- else}}
   create{{.NamePascal}}(name: String!): {{.NamePascal}}!
+{{- end}}
   update{{.NamePascal}}(id: ID!, name: String!): {{.NamePascal}}!
   delete{{.NamePascal}}(id: ID!): Boolean!
 }

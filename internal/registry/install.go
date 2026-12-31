@@ -170,6 +170,8 @@ func resolveVars(b *Block, m *Manifest, params map[string]any) (map[string]any, 
 		// For when: a file of each front-end mode, see exclusive.
 		"AuthSession": session,
 		"AuthBearer":  !session,
+		// The entity generator: false unless `ix add entity --tenant` says so.
+		"Tenant": false,
 	}
 	for _, v := range b.Vars {
 		if v.From == "" {

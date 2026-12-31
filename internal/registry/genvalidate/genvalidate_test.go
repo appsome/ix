@@ -66,10 +66,17 @@ func assembleProject(t *testing.T) *assembled {
 	runIX(t, ix, root, "add", "entity", "--name", "product", "--frontend")
 
 	// Make the entity slice coherent for sqlc: add the table its queries assume.
-	appendProductsTable(t, root)
+	appendTable(t, root, "CREATE TABLE products (\n    id   bigserial PRIMARY KEY,\n    name text NOT NULL\n);\n")
+
+	// An entity of a tenant needs the tenants.
+	refused := exec.Command(ix, "add", "entity", "--name", "gadget", "--tenant")
+	refused.Dir = root
+	if out, err := refused.CombinedOutput(); err == nil || !strings.Contains(string(out), `run "ix add tenancy" first`) {
+		t.Fatalf("--tenant without the tenancy block: %v\n%s", err, out)
+	}
 
 	for _, block := range []string{
-		"authz", "auth-jwt", "oidc-bff", "metrics", "pubsub", "jobs", "outbox", "admin-cli",
+		"authz", "auth-jwt", "oidc-bff", "metrics", "pubsub", "jobs", "outbox", "tenancy", "admin-cli",
 		"docker", "compose", "helm",
 		"ci-github", "ci-gitlab", "admin-svelte",
 		// jobs-admin requires both jobs and admin-svelte, so it comes last.
@@ -77,6 +84,14 @@ func assembleProject(t *testing.T) *assembled {
 	} {
 		runIX(t, ix, root, "add", block)
 	}
+	// --tenant on an entity that exists changes nothing: that is an error, and not OK.
+	refused = exec.Command(ix, "add", "entity", "--name", "product", "--tenant")
+	refused.Dir = root
+	if out, err := refused.CombinedOutput(); err == nil || !strings.Contains(string(out), "did not change the files that exist (internal/datastore/queries/product.sql") {
+		t.Fatalf("--tenant on an entity that exists: %v\n%s", err, out)
+	}
+	runIX(t, ix, root, "add", "entity", "--name", "gadget", "--tenant")
+	appendTable(t, root, "CREATE TABLE gadgets (\n    id     bigserial PRIMARY KEY,\n    org_id uuid NOT NULL REFERENCES tenants (org_id),\n    name   text NOT NULL\n);\nCREATE INDEX gadgets_org_id ON gadgets (org_id, id);\n")
 	return &assembled{ix: ix, root: root, moduleRoot: moduleRoot}
 }
 
@@ -91,17 +106,14 @@ func runIX(t *testing.T, ix, dir string, args ...string) {
 	}
 }
 
-func appendProductsTable(t *testing.T, root string) {
+func appendTable(t *testing.T, root, table string) {
 	t.Helper()
 	schema := filepath.Join(root, "internal/datastore/schema.sql")
 	b, err := os.ReadFile(schema)
 	if err != nil {
 		t.Fatalf("read schema.sql: %v", err)
 	}
-	const table = "\n\nCREATE TABLE products (\n" +
-		"    id   bigserial PRIMARY KEY,\n" +
-		"    name text NOT NULL\n);\n"
-	if err := os.WriteFile(schema, append(b, table...), 0o644); err != nil {
+	if err := os.WriteFile(schema, append(b, "\n\n"+table...), 0o644); err != nil {
 		t.Fatalf("write schema.sql: %v", err)
 	}
 }

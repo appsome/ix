@@ -1,3 +1,97 @@
+{{if .Tenant -}}
+// Package {{.Name}} is the repository of the {{.NamePascal}} entity, which belongs
+// to a tenant. Every method works within the orgs the request may see: a row of
+// another org does not exist for it, so it gets sql.ErrNoRows and never "forbidden".
+package {{.Name}}
+
+import (
+	"context"
+	"database/sql"
+
+	"github.com/google/uuid"
+
+	"{{.Module}}/internal/datastore/pkg/db"
+)
+
+// Scope says which orgs a request may see. The Scope of the tenants store fits
+// (tenancy block).
+type Scope interface {
+	OrgIDs(ctx context.Context) ([]string, error)
+	TargetOrg(ctx context.Context, requested string) (string, error)
+}
+
+// Repository is the {{.NamePascal}} data-access surface for resolvers.
+type Repository struct {
+	q     *db.Queries
+	scope Scope
+}
+
+// NewRepository returns the repository over the sqlc Queries, within scope.
+func NewRepository(q *db.Queries, scope Scope) *Repository {
+	return &Repository{q: q, scope: scope}
+}
+
+// Create{{.NamePascal}} makes a row in orgID, or in the org of the caller when orgID is "". An
+// org the caller may not see is tenancy.ErrOutOfScope: answer it as "not found".
+func (r *Repository) Create{{.NamePascal}}(ctx context.Context, orgID, name string) (db.{{.NamePascal}}, error) {
+	org, err := r.scope.TargetOrg(ctx, orgID)
+	if err != nil {
+		return db.{{.NamePascal}}{}, err
+	}
+	id, err := uuid.Parse(org)
+	if err != nil {
+		return db.{{.NamePascal}}{}, err
+	}
+	return r.q.Create{{.NamePascal}}(ctx, db.Create{{.NamePascal}}Params{OrgID: id, Name: name})
+}
+
+func (r *Repository) Get{{.NamePascal}}(ctx context.Context, id int64) (db.{{.NamePascal}}, error) {
+	orgs, err := r.scope.OrgIDs(ctx)
+	if err != nil {
+		return db.{{.NamePascal}}{}, err
+	}
+	return r.q.Get{{.NamePascal}}(ctx, db.Get{{.NamePascal}}Params{ID: id, OrgIds: orgs})
+}
+
+// List{{.NamePascal}} fills in the orgs of arg.
+func (r *Repository) List{{.NamePascal}}(ctx context.Context, arg db.List{{.NamePascal}}Params) ([]db.{{.NamePascal}}, error) {
+	orgs, err := r.scope.OrgIDs(ctx)
+	if err != nil {
+		return nil, err
+	}
+	arg.OrgIds = orgs
+	return r.q.List{{.NamePascal}}(ctx, arg)
+}
+
+func (r *Repository) Count{{.NamePascal}}(ctx context.Context) (int64, error) {
+	orgs, err := r.scope.OrgIDs(ctx)
+	if err != nil {
+		return 0, err
+	}
+	return r.q.Count{{.NamePascal}}(ctx, orgs)
+}
+
+func (r *Repository) Update{{.NamePascal}}(ctx context.Context, id int64, name string) (db.{{.NamePascal}}, error) {
+	orgs, err := r.scope.OrgIDs(ctx)
+	if err != nil {
+		return db.{{.NamePascal}}{}, err
+	}
+	return r.q.Update{{.NamePascal}}(ctx, db.Update{{.NamePascal}}Params{ID: id, Name: name, OrgIds: orgs})
+}
+
+// Delete{{.NamePascal}} returns sql.ErrNoRows when there is no such row in scope.
+func (r *Repository) Delete{{.NamePascal}}(ctx context.Context, id int64) error {
+	orgs, err := r.scope.OrgIDs(ctx)
+	if err != nil {
+		return err
+	}
+	n, err := r.q.Delete{{.NamePascal}}(ctx, db.Delete{{.NamePascal}}Params{ID: id, OrgIds: orgs})
+	if err == nil && n == 0 {
+		err = sql.ErrNoRows
+	}
+	return err
+}
+{{else -}}
 // Package {{.Name}} is the repository wrapper for the {{.NamePascal}} entity.
 // It exposes a narrow interface over the sqlc-generated Queries so resolvers
 // depend on a small, mockable surface rather than the full Querier.
@@ -22,3 +116,4 @@ type Repository interface {
 
 // NewRepository wraps the sqlc Queries as a {{.NamePascal}} Repository.
 func NewRepository(q *db.Queries) Repository { return q }
+{{end -}}

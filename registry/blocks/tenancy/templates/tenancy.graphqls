@@ -1,0 +1,2 @@
+# The id of an org (tenancy block). Entities made with `ix add entity --tenant` use it.
+scalar UUID

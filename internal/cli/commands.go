@@ -119,6 +119,7 @@ func cmdAdd(ctx context.Context, args []string) error {
 	fs := flag.NewFlagSet("add", flag.ContinueOnError)
 	name := fs.String("name", "", "entity name (for the `entity` generator block)")
 	frontend := fs.Bool("frontend", false, "also scaffold frontend files (for `entity`)")
+	tenant := fs.Bool("tenant", false, "the entity belongs to a tenant (for `entity`; needs the tenancy block)")
 	noHooks := fs.Bool("no-hooks", false, "do not run post_add hooks")
 
 	// Parse flags that may be interspersed with positional block names, so the
@@ -164,6 +165,12 @@ func cmdAdd(ctx context.Context, args []string) error {
 	if *frontend {
 		params["Frontend"] = true
 	}
+	if *tenant {
+		if !slices.ContainsFunc(manifest.Blocks, func(b registry.InstalledBlock) bool { return b.Name == "tenancy" }) {
+			return fmt.Errorf(`add: --tenant needs the tenancy block: run "ix add tenancy" first`)
+		}
+		params["Tenant"] = true
+	}
 
 	for _, block := range blocks {
 		if err := installBlock(root, manifest, lock, block, params, !*noHooks); err != nil {
@@ -182,11 +189,17 @@ func installBlock(root string, m *registry.Manifest, lock *registry.Lockfile, na
 		return err
 	}
 	logf("Adding %s@%s — %s", b.Name, b.Version, b.Summary)
-	_, err = registry.Install(root, m, lock, b, registry.InstallOptions{
+	res, err := registry.Install(root, m, lock, b, registry.InstallOptions{
 		Params:   params,
 		RunHooks: runHooks,
 		Logf:     logf,
 	})
+	// add never writes over a file: an entity made without --tenant would stay as it
+	// is, with queries that return the rows of every org, and the command would say OK.
+	if err == nil && params["Tenant"] == true && len(res.Skipped) > 0 {
+		return fmt.Errorf("add: --tenant did not change the files that exist (%s): if they were made without --tenant, delete them and run the command again",
+			strings.Join(res.Skipped, ", "))
+	}
 	return err
 }
 
