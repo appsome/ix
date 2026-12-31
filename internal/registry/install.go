@@ -161,11 +161,15 @@ func Install(root string, m *Manifest, lock *Lockfile, b *Block, opts InstallOpt
 // (resolved against the manifest) plus always-available built-ins and any
 // command params.
 func resolveVars(b *Block, m *Manifest, params map[string]any) (map[string]any, error) {
+	session := m.Frontend.Auth == "session"
 	vars := map[string]any{
 		"Module":    m.Module,
 		"App":       path.Base(m.Module), // last module segment: image/chart/service name
 		"PostGIS":   m.Database.PostGIS,
 		"Timestamp": timestamp(),
+		// For when: a file of each front-end mode, see exclusive.
+		"AuthSession": session,
+		"AuthBearer":  !session,
 	}
 	for _, v := range b.Vars {
 		if v.From == "" {

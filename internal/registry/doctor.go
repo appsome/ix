@@ -1,6 +1,7 @@
 package registry
 
 import (
+	"bytes"
 	"fmt"
 	"maps"
 	"os"
@@ -62,6 +63,22 @@ func CheckDrift(root string, lock *Lockfile) []DriftEntry {
 		}
 	}
 	return out
+}
+
+// FrontendWarnings lists what a project with frontend.auth: session still lacks.
+func FrontendWarnings(root string, m *Manifest) []string {
+	if m.Frontend.Auth != "session" {
+		return nil
+	}
+	var w []string
+	if !manifestHasBlock(m, "oidc-bff") {
+		w = append(w, "frontend.auth is session, but nobody can sign in without the oidc-bff block: run `ix add oidc-bff`")
+	}
+	auth := destPath(m, "web/src/lib/ix/auth.ts")
+	if b, err := os.ReadFile(filepath.Join(root, auth)); err == nil && bytes.Contains(b, []byte("localStorage")) {
+		w = append(w, fmt.Sprintf("frontend.auth is session, but %s still keeps a token in the browser: run `ix upgrade admin-svelte`", auth))
+	}
+	return w
 }
 
 func fileExists(abs string) bool {

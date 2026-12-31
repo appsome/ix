@@ -141,6 +141,7 @@ frontend:
   framework: sveltekit
   ui: shadcn-svelte
   graphql: houdini
+  auth: session                        # admin sign-in: bearer (default) or session (oidc-bff)
 blocks:                                # installed blocks (managed by `ix add`)
   - name: core-schema
   - name: graphql-server
