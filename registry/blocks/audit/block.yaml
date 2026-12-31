@@ -1,0 +1,87 @@
+# Runtime-glue block (docs/DESIGN.md §6).
+#
+# Who changed what: a table of audit entries that only grows, a store that records an
+# entry in the transaction of the change, and a partition for each month that a
+# setting drops when it is old. The entry, and what fills it from the request, are
+# imported from github.com/appsome/ix/runtime/audit; this block vendors the table, its
+# sqlc queries, the store and the wiring.
+name: audit
+version: 0.1.0
+category: runtime-glue
+summary: Who changed what, recorded in the caller's transaction; a partition for each month, dropped by age.
+
+requires:
+  - core-schema
+  - graphql-server
+
+runtime:
+  module: github.com/appsome/ix/runtime
+  version: v0.11.0
+  packages: [audit, auth, authz]
+
+vars:
+  - { name: Module, from: module }
+
+files:
+  - { src: audit.sql,          dest: internal/datastore/queries/audit.sql, raw: true }
+  - { src: store.go.tmpl,      dest: internal/auditlog/store.go }
+  - { src: partitions.go.tmpl, dest: internal/auditlog/partitions.go }
+  - { src: wire.go.tmpl,       dest: internal/auditlog/wire.go }
+
+patches:
+  - file: internal/datastore/schema.sql
+    anchor: 'CREATE SCHEMA IF NOT EXISTS "public";'
+    present: "CREATE TABLE audit_events"
+    insert: |
+      -- Who changed what (audit block). The table only grows: nothing changes an entry,
+      -- and old months go away as whole partitions. An entry is in the partition of its
+      -- month when there is one, and in the default one otherwise, so a write never
+      -- fails for a partition that is missing. The service makes the partitions of the
+      -- months to come while it runs. ip is text, an address in its usual form or '':
+      -- cast it (ip::inet) to ask for a network.
+      CREATE TABLE audit_events (
+          id           uuid        NOT NULL,
+          at           timestamptz NOT NULL,
+          org_id       uuid,
+          actor        text        NOT NULL,
+          on_behalf_of text        NOT NULL DEFAULT '',
+          action       text        NOT NULL,
+          entity_type  text        NOT NULL DEFAULT '',
+          entity_id    text        NOT NULL DEFAULT '',
+          changes      jsonb       NOT NULL DEFAULT '{}',
+          outcome      text        NOT NULL DEFAULT 'ok',
+          ip           text        NOT NULL DEFAULT '',
+          user_agent   text        NOT NULL DEFAULT '',
+          request_id   text        NOT NULL DEFAULT '',
+          trace_id     text        NOT NULL DEFAULT '',
+          PRIMARY KEY (at, id)
+      ) PARTITION BY RANGE (at);
+      CREATE INDEX audit_events_org_at ON audit_events (org_id, at DESC, id DESC);
+      CREATE INDEX audit_events_entity ON audit_events (entity_type, entity_id, at DESC);
+      CREATE INDEX audit_events_actor_at ON audit_events (actor, at DESC);
+      CREATE TABLE audit_events_default PARTITION OF audit_events DEFAULT;
+  # Before RealIP of chi, which puts what a header says in the place of the address of
+  # the peer. The anchor is in internal/api/server/server.go since graphql-server 0.3.2.
+  - file: internal/api/server/server.go
+    anchor: "// ix:middleware"
+    present: "auditlog.MustCapture("
+    imports:
+      - "{{.Module}}/internal/auditlog"
+    insert: |
+      r.Use(auditlog.MustCapture())
+  - file: cmd/api/main.go
+    anchor: "// ix:wire-services"
+    present: "auditlog.Start("
+    imports:
+      - "{{.Module}}/internal/auditlog"
+    insert: |
+      auditLog, err := auditlog.Start(shutdownCtx, database)
+      if err != nil {
+      	log.Fatalf("auditlog: %v", err)
+      }
+      _ = auditLog // .Record(ctx, tx, audit.Entry{...}) in the transaction of a change
+
+hooks:
+  post_add:
+    - "go mod tidy"
+    - "echo 'Next: run `ix migrate new audit` and `ix generate`. Record what a mutation changed with Store.Record inside its transaction (see the README of the block). If a patch reported a missing anchor, run `ix upgrade graphql-server`, then `ix add audit` again.'"

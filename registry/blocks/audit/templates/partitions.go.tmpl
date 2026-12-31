@@ -1,0 +1,141 @@
+package auditlog
+
+import (
+	"context"
+	"database/sql"
+	"fmt"
+	"regexp"
+	"strconv"
+	"time"
+)
+
+// The entries of a month are in a table of their own, audit_events_y2026m03, so
+// that a month that is old enough goes away with one DROP TABLE. Every name here is
+// made from a date, and never from what somebody sent.
+
+var partitionPattern = regexp.MustCompile(`^audit_events_y(\d{4})m(\d{2})$`)
+
+func monthOf(t time.Time) time.Time {
+	t = t.UTC()
+	return time.Date(t.Year(), t.Month(), 1, 0, 0, 0, 0, time.UTC)
+}
+
+func partitionName(month time.Time) string {
+	return fmt.Sprintf("audit_events_y%04dm%02d", month.Year(), int(month.Month()))
+}
+
+// lockTimeout is how long a change of the partitions waits for a lock. A lock that
+// waits makes every later statement on the table wait behind it, so it gives up
+// soon, and the next run tries again.
+const lockTimeout = `SET LOCAL lock_timeout = '5s'`
+
+// EnsurePartitions makes the partition of the month of now and of the months after
+// it, when they are missing. Entries of such a month that are in the default
+// partition move into the new one, in the same transaction. It is safe in every
+// replica at once.
+func EnsurePartitions(ctx context.Context, database *sql.DB, now time.Time, months int) error {
+	for i := 0; i <= months; i++ {
+		if err := ensurePartition(ctx, database, monthOf(now).AddDate(0, i, 0)); err != nil {
+			return fmt.Errorf("auditlog: partition %s: %w", partitionName(monthOf(now).AddDate(0, i, 0)), err)
+		}
+	}
+	return nil
+}
+
+func ensurePartition(ctx context.Context, database *sql.DB, month time.Time) error {
+	name := partitionName(month)
+	var exists bool
+	if err := database.QueryRowContext(ctx, `SELECT to_regclass($1) IS NOT NULL`, name).Scan(&exists); err != nil || exists {
+		return err
+	}
+	// The bounds say their time zone: a session in another one makes the same month.
+	const bound = "2006-01-02 15:04:05+00"
+	from, to := month.Format(bound), month.AddDate(0, 1, 0).Format(bound)
+
+	tx, err := database.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	for _, statement := range []string{
+		lockTimeout,
+		// Nothing is added to the default partition while its entries of the month move
+		// out: the new partition is refused while one is left. Whoever comes second
+		// finds the partition made.
+		`LOCK TABLE audit_events_default IN ACCESS EXCLUSIVE MODE`,
+		`CREATE TEMP TABLE audit_events_moving ON COMMIT DROP AS
+		   SELECT * FROM audit_events_default WHERE at >= '` + from + `' AND at < '` + to + `'`,
+		`DELETE FROM audit_events_default WHERE at >= '` + from + `' AND at < '` + to + `'`,
+		`CREATE TABLE IF NOT EXISTS ` + name + ` PARTITION OF audit_events FOR VALUES FROM ('` + from + `') TO ('` + to + `')`,
+		`INSERT INTO audit_events SELECT * FROM audit_events_moving`,
+	} {
+		if _, err := tx.ExecContext(ctx, statement); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
+}
+
+// DropOldPartitions drops the partitions of the months that ended more than
+// keepMonths months before the month of now, with their entries, and returns their
+// names. With keepMonths 1 the month of now and the one before it stay. 0 keeps
+// every month. The default partition always stays.
+func DropOldPartitions(ctx context.Context, database *sql.DB, now time.Time, keepMonths int) ([]string, error) {
+	if keepMonths <= 0 {
+		return nil, nil
+	}
+	rows, err := database.QueryContext(ctx,
+		`SELECT c.relname FROM pg_inherits i JOIN pg_class c ON c.oid = i.inhrelid WHERE i.inhparent = to_regclass('audit_events') ORDER BY c.relname`)
+	if err != nil {
+		return nil, fmt.Errorf("auditlog: partitions: %w", err)
+	}
+	defer func() { _ = rows.Close() }()
+	oldest := monthOf(now).AddDate(0, -keepMonths, 0)
+	var old []string
+	for rows.Next() {
+		var name string
+		if err := rows.Scan(&name); err != nil {
+			return nil, fmt.Errorf("auditlog: partitions: %w", err)
+		}
+		m := partitionPattern.FindStringSubmatch(name)
+		if m == nil {
+			continue
+		}
+		year, _ := strconv.Atoi(m[1])
+		month, _ := strconv.Atoi(m[2])
+		if at := time.Date(year, time.Month(month), 1, 0, 0, 0, 0, time.UTC); at.Before(oldest) {
+			old = append(old, partitionName(at))
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("auditlog: partitions: %w", err)
+	}
+	var dropped []string
+	for _, name := range old {
+		if err := dropPartition(ctx, database, name); err != nil {
+			return dropped, fmt.Errorf("auditlog: drop %s: %w", name, err)
+		}
+		dropped = append(dropped, name)
+	}
+	return dropped, nil
+}
+
+func dropPartition(ctx context.Context, database *sql.DB, name string) error {
+	tx, err := database.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	for _, statement := range []string{
+		lockTimeout,
+		// The table first and then its partition, as a query locks them: the other
+		// order can wait for a query that waits for this.
+		`LOCK TABLE audit_events IN ACCESS EXCLUSIVE MODE`,
+		`DROP TABLE IF EXISTS ` + name,
+	} {
+		if _, err := tx.ExecContext(ctx, statement); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
+}

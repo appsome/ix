@@ -2,7 +2,7 @@
   "version": "0.7.0",
   "blocks": [
     { "name": "core-schema",    "version": "0.2.0", "category": "codegen",      "summary": "Schema-first pipeline: schema.sql + sqlc.yaml + atlas.hcl + generate scripts." },
-    { "name": "graphql-server", "version": "0.3.1", "category": "codegen",      "summary": "chi HTTP server + gqlgen scaffold + connection/filter/pagination helpers." },
+    { "name": "graphql-server", "version": "0.3.2", "category": "codegen",      "summary": "chi HTTP server + gqlgen scaffold + connection/filter/pagination helpers." },
     { "name": "entity",         "version": "0.3.0", "category": "generator",    "summary": "Scaffold a full vertical slice (queries + repo + graphqls + resolver [+ frontend]); --tenant keeps it within the orgs of a request." },
     { "name": "authz",          "version": "0.2.0", "category": "runtime-glue", "summary": "Casbin RBAC-with-domains authorization wired into chi + gqlgen." },
     { "name": "auth-jwt",       "version": "0.2.0", "category": "runtime-glue", "summary": "JWT issue/validate + claims, login flow, auth middleware." },
@@ -12,6 +12,7 @@
     { "name": "jobs",           "version": "0.2.0", "category": "runtime-glue", "summary": "Background task queue on Redis (Asynq) or NATS JetStream + worker binary; optional admin via jobs-admin." },
     { "name": "outbox",         "version": "0.1.0", "category": "runtime-glue", "summary": "Domain events written in the caller's transaction, relayed to NATS JetStream in order, consumed once." },
     { "name": "tenancy",        "version": "0.1.0", "category": "runtime-glue", "summary": "Tenants pushed by a platform, the tree of orgs, the orgs a request may see, and the control plane of the platform." },
+    { "name": "audit",          "version": "0.1.0", "category": "runtime-glue", "summary": "Who changed what, recorded in the caller's transaction; a partition for each month, dropped by age." },
     { "name": "admin-cli",      "version": "0.1.1", "category": "infra",        "summary": "CLI for user/role/policy management." },
     { "name": "docker",         "version": "0.1.1", "category": "infra",        "summary": "Multi-service Dockerfiles + dev hot-reload (air)." },
     { "name": "compose",        "version": "0.2.0", "category": "infra",        "summary": "docker-compose: postgres(+postgis), redis, services, migrations." },

@@ -76,7 +76,7 @@ func assembleProject(t *testing.T) *assembled {
 	}
 
 	for _, block := range []string{
-		"authz", "auth-jwt", "oidc-bff", "metrics", "pubsub", "jobs", "outbox", "tenancy", "admin-cli",
+		"authz", "auth-jwt", "oidc-bff", "metrics", "pubsub", "jobs", "outbox", "tenancy", "audit", "admin-cli",
 		"docker", "compose", "helm",
 		"ci-github", "ci-gitlab", "admin-svelte",
 		// jobs-admin requires both jobs and admin-svelte, so it comes last.

@@ -1,0 +1,111 @@
+package auditlog
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"fmt"
+	"log"
+	"net/http"
+	"os"
+	"strconv"
+	"time"
+
+	"github.com/google/uuid"
+
+	"github.com/appsome/ix/runtime/audit"
+	"github.com/appsome/ix/runtime/authz"
+	"github.com/appsome/ix/runtime/util"
+)
+
+// monthsAhead is how many months after this one have their partition made.
+const monthsAhead = 2
+
+// Start returns the store, and keeps the partitions of the table while ctx lives: at
+// once and then every day it makes those of this month and of the next two, and drops
+// those that are older than the setting says. Every replica may run it.
+//
+//	AUDIT_RETENTION_MONTHS  how many months before this one are kept; default 0, which keeps all
+//
+// When the partitions cannot be made, for one because the user of the database may
+// not make a table, that is logged and the entries go to the default partition.
+func Start(ctx context.Context, database *sql.DB) (*Store, error) {
+	value := util.GetEnv("AUDIT_RETENTION_MONTHS", "0")
+	keep, err := strconv.Atoi(value)
+	if err != nil || keep < 0 {
+		return nil, fmt.Errorf("AUDIT_RETENTION_MONTHS is %q: set how many months to keep, or 0 to keep all", value)
+	}
+	go func() {
+		for {
+			maintain(ctx, database, time.Now(), keep)
+			select {
+			case <-ctx.Done():
+				return
+			case <-time.After(24 * time.Hour):
+			}
+		}
+	}()
+	return New(database), nil
+}
+
+func maintain(ctx context.Context, database *sql.DB, now time.Time, keep int) {
+	if err := EnsurePartitions(ctx, database, now, monthsAhead); err != nil && ctx.Err() == nil {
+		log.Printf("%v (entries go to the default partition meanwhile)", err)
+	}
+	dropped, err := DropOldPartitions(ctx, database, now, keep)
+	if len(dropped) > 0 {
+		log.Printf("auditlog: dropped the entries of %v: older than AUDIT_RETENTION_MONTHS=%d", dropped, keep)
+	}
+	if err != nil && ctx.Err() == nil {
+		log.Print(err)
+	}
+}
+
+// MustCapture returns the middleware that keeps where a request came from, for the
+// entries that are recorded with its context (audit.CaptureRequest).
+//
+//	AUDIT_TRUSTED_PROXIES  networks whose X-Forwarded-For is believed, such as
+//	                       10.0.0.0/8,192.168.1.5; default none: the address is that of the peer
+//
+// It panics when the setting is no list of networks.
+func MustCapture() func(http.Handler) http.Handler {
+	trusted, err := audit.ParsePrefixes(os.Getenv("AUDIT_TRUSTED_PROXIES"))
+	if err != nil {
+		panic(fmt.Sprintf("auditlog: AUDIT_TRUSTED_PROXIES: %v", err))
+	}
+	return audit.CaptureRequest(audit.RequestOptions{TrustedProxies: trusted})
+}
+
+// AuthzAuditor records the changes of policies and of roles that are made through
+// authz.Service: give it to authz.WithAuditor. An entry is written on its own, after
+// the change is stored, because the policies are not written in a transaction that
+// this could be part of: an entry can be missing for a change that was made when the
+// database fails between the two.
+type AuthzAuditor struct{ Store *Store }
+
+// CreateAuditLog implements authz.Auditor. The action is that of authz, such as
+// authz.policy.added; the org is the domain of the row when that is a UUID.
+func (a AuthzAuditor) CreateAuditLog(ctx context.Context, entry authz.AuditLogEntry) error {
+	e := audit.Entry{
+		Actor:      entry.Subject,
+		Action:     entry.Action,
+		EntityType: entry.EntityType,
+		EntityID:   entry.EntityID,
+		Changes:    entry.Changes,
+	}
+	if id, err := uuid.Parse(entry.Domain); err == nil {
+		e.OrgID = id.String()
+	}
+	err := a.Store.RecordStandalone(ctx, e)
+	if errors.Is(err, audit.ErrNoActor) {
+		// A change of who may do what is recorded also when nobody says who made it.
+		log.Printf("auditlog: %s of %s has no actor: call it with authz.WithActor, or with the principal of the request", entry.Action, entry.EntityID)
+		e.Actor = "svc:unknown"
+		err = a.Store.RecordStandalone(ctx, e)
+	}
+	if err != nil {
+		// authz.Service does not look at this error.
+		log.Printf("auditlog: %s of %s is not recorded: %v", entry.Action, entry.EntityID, err)
+	}
+	return err
+}
