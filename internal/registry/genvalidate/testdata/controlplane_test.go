@@ -2,8 +2,10 @@ package tenants
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -12,9 +14,13 @@ import (
 	"testing"
 	"time"
 
+	"github.com/appsome/ix/runtime/auth"
 	"github.com/appsome/ix/runtime/auth/authtest"
 	"github.com/appsome/ix/runtime/tenancy"
 	"github.com/appsome/ix/runtime/tenancy/controlplane"
+
+	"example.com/acme/widgets/internal/datastore/pkg/db"
+	"example.com/acme/widgets/internal/datastore/pkg/gadget"
 )
 
 // platform calls the control plane over the store, as the platform does.
@@ -169,6 +175,127 @@ func TestThePlatformSuspendsResumesAndCancels(t *testing.T) {
 	}
 }
 
+// A tenant that is not active reads, and changes nothing, from the moment the platform
+// says so until it resumes the tenant.
+func TestATenantThatIsNotActiveChangesNothing(t *testing.T) {
+	s := open(t)
+	p := newPlatform(t, s)
+	tree(t, s)
+	gadgets := gadget.NewRepository(db.New(s.db), s.Scope())
+	owner, above, stranger := as(d, auth.OrgScopeSelf), as(a, auth.OrgScopeSubtree), as(b, auth.OrgScopeSubtree)
+	row, err := gadgets.CreateGadget(owner, "", "of d")
+	if err != nil {
+		t.Fatal(err)
+	}
+	writes := func(who context.Context) []error {
+		_, made := gadgets.CreateGadget(who, d, "more")
+		_, changed := gadgets.UpdateGadget(who, row.ID, "changed")
+		return []error{made, changed, gadgets.DeleteGadget(who, row.ID)}
+	}
+	refused := func(when string, who context.Context) {
+		t.Helper()
+		for i, err := range writes(who) {
+			if tenancy.ErrorCode(err) != "tenant_suspended" {
+				t.Errorf("%s, write %d: %v", when, i, err)
+			}
+		}
+		if got, err := gadgets.GetGadget(who, row.ID); err != nil || got.Name != "of d" {
+			t.Errorf("%s: reads %+v (%v)", when, got, err)
+		}
+	}
+
+	for _, action := range []string{"suspend", "cancel"} {
+		p.want("POST", "/tenants/"+d+":"+action, "", 200, "", "")
+		refused(action+", the owner", owner)
+		refused(action+", from above", above)
+		// Who may not see the tenant does not learn its status.
+		if _, err := gadgets.UpdateGadget(stranger, row.ID, "taken"); !errors.Is(err, sql.ErrNoRows) {
+			t.Errorf("%s, a stranger: %v", action, err)
+		}
+		if _, err := gadgets.CreateGadget(stranger, d, "planted"); !errors.Is(err, tenancy.ErrOutOfScope) {
+			t.Errorf("%s, a stranger makes a row: %v", action, err)
+		}
+		// Only this tenant stops: not the one above it.
+		if _, err := gadgets.CreateGadget(above, c, "of c"); err != nil {
+			t.Errorf("%s: the tenant above cannot write: %v", action, err)
+		}
+	}
+	for _, gone := range []string{"purging", "purged"} {
+		if _, err := s.db.Exec(`UPDATE tenants SET status = $1 WHERE org_id = $2`, gone, d); err != nil {
+			t.Fatal(err)
+		}
+		refused(gone+", the owner", owner)
+	}
+
+	if _, err := s.db.Exec(`UPDATE tenants SET status = 'suspended' WHERE org_id = $1`, d); err != nil {
+		t.Fatal(err)
+	}
+	// A tenant below a suspended one goes on: the platform suspends each.
+	p.want("POST", "/tenants/"+c+":suspend", "", 200, "status", "suspended")
+	p.want("POST", "/tenants/"+d+":resume", "", 200, "status", "active")
+	for i, err := range writes(owner) {
+		if err != nil {
+			t.Errorf("after the resume, write %d: %v", i, err)
+		}
+	}
+	if _, err := gadgets.CreateGadget(above, c, "of c"); !errors.Is(err, tenancy.ErrTenantSuspended) {
+		t.Errorf("a write to the suspended tenant above: %v", err)
+	}
+}
+
+// A write in a transaction asks the tenants in that transaction. Asked through the
+// pool, it would hold one connection and wait for a second: here there is no second.
+func TestAWriteInATransactionNeedsOneConnection(t *testing.T) {
+	s := open(t)
+	tree(t, s)
+	s.db.SetMaxOpenConns(1)
+	inTx := func(who context.Context, write func(*sql.Tx, *gadget.Repository) error) error {
+		t.Helper()
+		who, cancel := context.WithTimeout(who, 5*time.Second)
+		defer cancel()
+		tx, err := s.db.BeginTx(who, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = tx.Rollback() }()
+		if err := write(tx, gadget.NewRepository(db.New(tx), s.WithTx(tx).Scope())); err != nil {
+			return err
+		}
+		return tx.Commit()
+	}
+	for name, who := range map[string]context.Context{"the owner": as(d, auth.OrgScopeSelf), "from above": as(a, auth.OrgScopeSubtree)} {
+		var id int64
+		err := inTx(who, func(_ *sql.Tx, gadgets *gadget.Repository) error {
+			row, err := gadgets.CreateGadget(who, d, "in a transaction")
+			if err != nil {
+				return err
+			}
+			id = row.ID
+			if _, err := gadgets.UpdateGadget(who, id, "changed"); err != nil {
+				return err
+			}
+			return gadgets.DeleteGadget(who, id)
+		})
+		if err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+		// The transaction has the status that it would write next to.
+		err = inTx(who, func(tx *sql.Tx, gadgets *gadget.Repository) error {
+			if _, err := s.WithTx(tx).SetStatus(who, d, tenancy.StatusSuspended); err != nil {
+				return err
+			}
+			_, err := gadgets.CreateGadget(who, d, "of a suspended tenant")
+			return err
+		})
+		if !errors.Is(err, tenancy.ErrTenantSuspended) {
+			t.Errorf("%s, suspended in the transaction: %v", name, err)
+		}
+		if got, err := s.Status(ctx, d); err != nil || got != tenancy.StatusActive {
+			t.Errorf("%s: after the rollback the tenant is %s (%v)", name, got, err)
+		}
+	}
+}
+
 func TestThePlatformSendsAConfigThatDoesNotFit(t *testing.T) {
 	s := open(t)
 	// A service that has no settings takes no settings.
@@ -196,6 +323,61 @@ func TestThePlatformSendsAConfigThatDoesNotFit(t *testing.T) {
 	// Nothing of the refused document is stored.
 	if got := get(t, s, a); got.ConfigVersion != 2 || !strings.Contains(string(got.Config), "30") || len(got.Hostnames) != 0 {
 		t.Fatalf("after a refused config: version %d, %s, hostnames %v", got.ConfigVersion, got.Config, got.Hostnames)
+	}
+	// Entitlements that the service could not read later are refused, too.
+	p.want("PUT", "/tenants/"+a, body("org-a", `, "entitlements": {"version": 1, "limits": {"gadgets": 2}}`, a), 400, "field", "entitlements.limits")
+}
+
+// The entitlements of a tenant, as an application uses them: a hard limit that two
+// tenants share, and a feature.
+func TestAHardLimitStopsWhatGoesBeyondIt(t *testing.T) {
+	s := open(t)
+	p := newPlatform(t, s)
+	limit := func(value int, pool string) string {
+		return fmt.Sprintf(`, "entitlements": {"version": %d, "features": {"exports": %t},
+			"limits": {"gadgets": {"value": %d, "enforcement": "hard", "scope": "subtree"%s}}}`, value, pool == "", value, pool)
+	}
+	shared := `, "pool_org_id": "` + a + `"`
+	p.want("PUT", "/tenants/"+a, body("org-a", limit(2, ""), a), 200, "", "")
+	p.want("PUT", "/tenants/"+b, body("org-b", limit(2, shared), a, b), 200, "", "")
+
+	queries := db.New(s.db)
+	gadgets := gadget.NewRepository(queries, s.Scope())
+	enforcer := &tenancy.Enforcer{Tenant: s.Get, Subtree: s.SubtreeIDs,
+		Count: func(ctx context.Context, _ string, orgs []string) (int64, error) {
+			return queries.CountGadget(ctx, orgs)
+		}}
+	create := func(org string) error {
+		if err := enforcer.CheckLimit(ctx, org, "gadgets", 1); err != nil {
+			return err
+		}
+		_, err := gadgets.CreateGadget(as(org, auth.OrgScopeSelf), "", "gadget")
+		return err
+	}
+	if err := errors.Join(create(a), create(b)); err != nil {
+		t.Fatal(err)
+	}
+	for _, org := range []string{a, b} {
+		var exceeded *tenancy.LimitExceededError
+		if err := create(org); !errors.As(err, &exceeded) || tenancy.ErrorCode(err) != "entitlement_limit_exceeded" ||
+			*exceeded != (tenancy.LimitExceededError{Key: "gadgets", Limit: 2, Current: 2, Requested: 1}) {
+			t.Errorf("the third gadget, of %s: %v", org, err)
+		}
+	}
+	// New entitlements apply at once.
+	p.want("PUT", "/tenants/"+b, body("org-b", limit(3, shared), a, b), 200, "", "")
+	if err := create(b); err != nil {
+		t.Errorf("after the limit was raised: %v", err)
+	}
+	if err := create(a); err == nil {
+		t.Error("the limit of the other tenant was raised, too")
+	}
+
+	if err := enforcer.RequireFeature(ctx, a, "exports"); err != nil {
+		t.Errorf("a feature that is on: %v", err)
+	}
+	if err := enforcer.RequireFeature(ctx, b, "exports"); tenancy.ErrorCode(err) != "feature_not_enabled" {
+		t.Errorf("a feature that is off: %v", err)
 	}
 }
 

@@ -154,7 +154,7 @@ func TestScoper(t *testing.T) {
 			return nil, fail // an org that is no tenant here has nothing below it
 		}
 		return []string{root, child}, fail
-	})
+	}, nil)
 	ids := func(ctx context.Context) []string {
 		t.Helper()
 		got, err := s.OrgIDs(ctx)
@@ -224,7 +224,7 @@ func TestMemoAsksOnceForARequest(t *testing.T) {
 		defer mu.Unlock()
 		calls++
 		return []string{root, child}, nil
-	})
+	}, nil)
 	handler := Memo(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
 		// The principal comes after Memo, as with a middleware that authenticates.
 		ctx := auth.WithPrincipal(r.Context(), &auth.Principal{Subject: "user:ada", OrgID: root, OrgScope: auth.OrgScopeSubtree})

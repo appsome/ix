@@ -9,8 +9,9 @@ Status: **available**. `ix add tenancy` vendors:
 
 - the tables `tenants` and `tenant_hostnames` in `schema.sql`, and their queries. Run
   `ix migrate new tenants` and `ix generate` afterwards.
-- `internal/tenants`: `Store` (`Put`, `Get`, `SetStatus`, `SubtreeIDs`, `InSubtree`,
-  `Parents`) and `Scope`, which answers which orgs a request may see.
+- `internal/tenants`: `Store` (`Put`, `Get`, `GetByHostname`, `Status`, `SetStatus`,
+  `SubtreeIDs`, `InSubtree`, `Parents`) and `Scope`, which answers which orgs a
+  request may see, and which of them may change data.
 - the control plane: the API that the platform provisions and manages the tenants
   with, on a listener of its own (`internal/tenants/controlplane.go`, started from
   `cmd/api/main.go`), and `internal/tenants/manifest.go`, which is yours.
@@ -118,8 +119,12 @@ The status of a tenant: a new one is `active`. `:suspend` and `:cancel` set
 `suspended` and `cancelled`, `:resume` sets `active` again. A cancelled tenant that
 is suspended stays cancelled: only a resume takes a cancellation back. Asking for
 the status a tenant has changes nothing. A tenant that is being purged, or is purged,
-is 404 for these calls, and 409 `tenant_purged` for a put. Nothing in the service
-looks at the status yet: a suspended tenant can still write.
+is 404 for these calls, and 409 `tenant_purged` for a put. What the status does to
+the requests of the tenant is below: "A tenant that is not active".
+
+A put is refused with 400 when its `entitlements` are not what `ParseEntitlements`
+reads (`invalid_field`), or its `config` does not fit the schema of the manifest
+(`invalid_config`): see "The config of a tenant".
 
 The status calls have no version, as a tenant document has: the platform sends those
 of one tenant in order, and does not send an older one again after a newer one. A
@@ -167,6 +172,9 @@ error.
 The stored config is `Tenant.Config`, as the platform sent it: decode it into a type
 of yours. A config that was stored before the schema changed is not checked again.
 
+A tenant is found by a host name of its own with `Store.GetByHostname(ctx, r.Host)`.
+It is also found when it is not active: look at its status.
+
 ## The orgs a request may see
 
 ```go
@@ -187,6 +195,73 @@ about permissions; check those with the `authz` block.
 `tenancy.Memo` keeps the orgs of a caller for one request. A WebSocket gets none:
 each of its operations asks again, so a subscription sees a tenant that was put, or
 moved away, after it connected.
+
+## A tenant that is not active
+
+Only an active tenant changes data. One that is suspended or cancelled, or whose data
+is being deleted, still reads:
+
+- `scope.TargetOrg` returns `tenancy.ErrTenantSuspended` for such an org, after the
+  check of the scope: who may not see an org does not learn its status.
+- `scope.CheckWritable(ctx, orgID)` is the same check for a write that does not go
+  through `TargetOrg`, such as a change of a row that exists. Call it with the org
+  of the row. The repository of an entity made with `--tenant` does both.
+- An org that is no tenant here may write.
+- The status is that of the org the write goes to, and of no other: a tenant below a
+  suspended one goes on, and a caller above a suspended tenant cannot write to it. The
+  platform suspends each tenant that has to stop.
+- The check reads the status from the database at every write, one lookup by the
+  primary key, so a suspension holds at once in every process. A write that is on
+  its way when the status changes can still land.
+
+The text of the error starts with its code, `tenant_suspended`, and
+`tenancy.ErrorCode(err)` returns the code alone: answer such a request with 403.
+What you write next to a repository, such as a job or another endpoint, has to ask
+`CheckWritable` itself.
+
+## Entitlements
+
+The entitlements of a tenant say what the platform lets it use: features that are on
+or off, and limits. `tenancy.ParseEntitlements` reads the stored document, and an
+`Enforcer` checks against it:
+
+```go
+enforcer := &tenancy.Enforcer{
+    Tenant:  tenantStore.Get,
+    Subtree: tenantStore.SubtreeIDs,
+    // How much of a limit the orgs use together. Yours: one case for each limit.
+    Count: func(ctx context.Context, limit string, orgs []string) (int64, error) {
+        return queries.CountInvoice(ctx, orgs)
+    },
+}
+if err := enforcer.RequireFeature(ctx, org, "exports"); err != nil { … }
+if err := enforcer.CheckLimit(ctx, org, "invoices", 1); err != nil { … } // before a create
+```
+
+- `RequireFeature` is `tenancy.ErrFeatureOff` (`feature_not_enabled`) unless the
+  document says `"features": {"exports": true}`. A feature is off where nothing says
+  that it is on: also for an org that is no tenant.
+- `CheckLimit` is a `*tenancy.LimitExceededError` (`entitlement_limit_exceeded`) when
+  what exists and what is to be added are together more than a limit with
+  `"enforcement": "hard"`. A soft limit refuses nothing: the platform bills what goes
+  beyond it. Check before something is made, never for what exists.
+- A limit with `"scope": "org"` counts the org alone. With `"scope": "subtree"` the
+  org shares it with the tenants below it, or, with `pool_org_id`, with that org and
+  the tenants below that one. The check reads the document of the org that the write
+  goes to: for a limit that a whole tree shares, the platform puts it in the
+  document of each tenant, with the `pool_org_id` of the top.
+- A mistake of the platform does not stop a tenant. No entitlements and no such limit
+  mean that nothing is limited. A hard limit without a value (or with `null`), a
+  negative value, a `pool_org_id` that is no UUID and a document that cannot be read
+  are logged and not enforced: a limit without a value is not a limit of 0. An error
+  of the database is returned: make nothing then.
+- The text of a `LimitExceededError` has the limit and what is used, of the whole
+  pool when the limit is shared.
+- The check and the write after it are two steps: requests that arrive together can
+  each pass, and end above the limit. When a limit must hold exactly, let the writers
+  of one pool wait for each other.
+
+Both read the entitlements at every check, so new ones apply at once.
 
 ## An entity of a tenant
 
@@ -213,6 +288,23 @@ invoices := invoice.NewRepository(db.New(database), tenantStore.Scope())
 row, err := invoices.GetInvoice(ctx, id) // sql.ErrNoRows for a row of another org
 ```
 
+A row of a tenant that is not active is not made, changed or deleted:
+`tenancy.ErrTenantSuspended`. A change or a delete is three queries: the row, to
+learn its org, the status of its tenant, and the change.
+
+In a transaction, give the repository the scope of the store in that transaction:
+
+```go
+tx, err := database.BeginTx(ctx, nil)
+invoices := invoice.NewRepository(db.New(tx), tenantStore.WithTx(tx).Scope())
+```
+
+`tenantStore.Scope()` would ask for the status on a second connection while the
+transaction holds the first. With as many such transactions as the pool has
+connections, each waits for one that never comes. The same holds for an `Enforcer`
+that checks in a transaction: give it `tenantStore.WithTx(tx).Get` and
+`tenantStore.WithTx(tx).SubtreeIDs`, and a `Count` that reads in the transaction.
+
 `--tenant` is for a new entity: `ix add` never writes over a file, so for an entity
 that exists it stops with an error and names the files. Delete them and run it again,
 or add `org_id = ANY(org_ids)` to the queries yourself.
@@ -222,7 +314,8 @@ The `orgId` of the GraphQL type is the scalar `UUID`, which `graphql-server` bin
 graphql-server` first; without it gqlgen makes a resolver for `orgId` that you would
 have to write.
 
-A query you add to the file must take `org_ids` too: nothing checks that for you.
+A query you add to the file must take `org_ids` too, and a method that changes a row
+must ask `CheckWritable`: nothing checks that for you.
 The pages made with `--frontend` do not show or ask for the org; a row is made in the
 org of the caller.
 

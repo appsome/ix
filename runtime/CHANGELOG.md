@@ -32,6 +32,15 @@ A service that serves many tenants, and shows a request the rows of its orgs.
   it does not name.
 - `tenancy`: `PutInput` and `PutResult`, the document of a tenant and what a put did
   with it.
+- `tenancy`: only an active tenant changes data. `NewScoper` takes a `StatusOf`, and
+  `TargetOrg` and `CheckWritable` return `ErrTenantSuspended` for the org of a tenant
+  that is suspended, cancelled, or being deleted.
+- `tenancy`: `ParseEntitlements` reads the entitlements of a tenant, and an
+  `Enforcer` checks against them: `RequireFeature` (`ErrFeatureOff`) and `CheckLimit`
+  (`*LimitExceededError`, for a hard limit of one org or of a pool of orgs).
+  `ErrorCode` gives the code of these errors for an answer.
+- `tenancy/controlplane`: a put is refused with `invalid_field` when the entitlements
+  are not what `ParseEntitlements` reads.
 
 ## v0.9.0
 

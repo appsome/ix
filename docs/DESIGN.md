@@ -278,7 +278,7 @@ block's `runtime.version` advances.
 | `metrics` | runtime-glue | Prometheus endpoint + error registry; logic in `runtime/metric`. |
 | `jobs` | runtime-glue | Background task queue on Redis (Asynq) or NATS JetStream + worker binary; logic in `runtime/jobs`. |
 | `outbox` | runtime-glue | Domain events written in the caller's transaction, relayed to NATS JetStream in order, consumed once; logic in `runtime/events`. |
-| `tenancy` | runtime-glue | Tenants pushed by a platform, the tree of orgs, the orgs a request may see, and the control plane that the platform manages them with, on a port of its own; logic in `runtime/tenancy`. |
+| `tenancy` | runtime-glue | Tenants pushed by a platform, the tree of orgs, the orgs a request may see and may change, checks of entitlements, and the control plane that the platform manages them with, on a port of its own; logic in `runtime/tenancy`. |
 | `jobs-admin` | frontend | Optional dashboard to monitor/manage background jobs. |
 | `admin-cli` | infra | user/role/policy management CLI. |
 | `docker` | infra | multi-service Dockerfiles + air hot-reload. |

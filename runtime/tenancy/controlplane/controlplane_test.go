@@ -490,6 +490,8 @@ func TestPutTenantRefusesADocumentThatIsNotValid(t *testing.T) {
 		{"/tenants/" + org, `{` + ok + `, "entitlements": {"version": "1"}}`, "entitlements.version"},
 		{"/tenants/" + org, `{` + ok + `, "entitlements": {"version": 1, "org_id": "11111111-2222-4333-8444-555555555555"}}`, "entitlements.org_id"},
 		{"/tenants/" + org, `{` + ok + `, "entitlements": {"version": 1, "org_id": 5}}`, "entitlements.org_id"},
+		{"/tenants/" + org, `{` + ok + `, "entitlements": {"version": 1, "features": ["exports"]}}`, "entitlements.features"},
+		{"/tenants/" + org, `{` + ok + `, "entitlements": {"version": 1, "limits": {"seats": {"value": "ten"}}}}`, "entitlements.limits.value"}, // the decoder does not name the limit
 		{"/tenants/" + org, `{` + ok + `, "config": 5}`, "config"},
 		{"/tenants/" + org, `{` + ok + `, "config": {"retention_days": 30}}`, "config.version"},
 	} {
