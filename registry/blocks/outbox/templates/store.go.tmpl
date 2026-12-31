@@ -1,0 +1,176 @@
+// Package outbox records the domain events of {{.Module}} in the transaction of the
+// change they describe, and hands them to the relay and the consumers of
+// github.com/appsome/ix/runtime/events (outbox block). See the README of the block.
+package outbox
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"fmt"
+	"time"
+
+	"github.com/google/uuid"
+
+	"github.com/appsome/ix/runtime/events"
+
+	"{{.Module}}/internal/datastore/pkg/db"
+)
+
+// Store keeps the events in the table outbox_events.
+type Store struct {
+	db *sql.DB
+	q  *db.Queries
+}
+
+// New returns the store of the database.
+func New(database *sql.DB) *Store {
+	return &Store{db: database, q: db.New(database)}
+}
+
+var (
+	_ events.Source = (*Store)(nil)
+	_ events.Stats  = (*Store)(nil)
+)
+
+// Append records e in the transaction of the change it describes: it is published
+// when tx commits, and never when tx rolls back. There is no way without a
+// transaction, because that is the point.
+func (s *Store) Append(ctx context.Context, tx *sql.Tx, e events.Event) error {
+	if err := e.Validate(); err != nil {
+		return err
+	}
+	err := s.q.WithTx(tx).InsertOutboxEvent(ctx, db.InsertOutboxEventParams{
+		ID:          uuid.MustParse(e.ID),
+		OrgID:       e.OrgID,
+		Type:        e.Type,
+		Subject:     e.Subject,
+		Actor:       e.Actor,
+		Traceparent: e.Traceparent,
+		EventTime:   e.Time.UTC(),
+		Data:        e.Data,
+	})
+	if err != nil {
+		return fmt.Errorf("outbox: append %s: %w", e.Type, err)
+	}
+	return nil
+}
+
+// AppendNew is events.NewEvent and Append. It returns the event.
+func (s *Store) AppendNew(ctx context.Context, tx *sql.Tx, typ, orgID string, data any) (events.Event, error) {
+	e, err := events.NewEvent(ctx, typ, orgID, data)
+	if err != nil {
+		return e, err
+	}
+	return e, s.Append(ctx, tx, e)
+}
+
+// RelayBatch implements events.Source. The row of outbox_relay is the lock: the relay
+// that holds it publishes, and gives each event the next published_seq in the same
+// transaction, so the numbers have no gaps and a reader never misses one.
+func (s *Store) RelayBatch(ctx context.Context, limit int, publish func(events.Event) error) (int, error) {
+	if err := s.q.EnsureOutboxRelay(ctx); err != nil {
+		return 0, fmt.Errorf("outbox: relay: %w", err)
+	}
+	// Not a transaction of ctx, which would roll back when ctx ends: what was published
+	// is marked even then.
+	tx, err := s.db.BeginTx(context.WithoutCancel(ctx), nil)
+	if err != nil {
+		return 0, fmt.Errorf("outbox: relay: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+	q := s.q.WithTx(tx)
+	last, err := q.LockOutboxRelay(ctx)
+	if errors.Is(err, sql.ErrNoRows) {
+		return 0, nil // another relay holds it
+	}
+	if err != nil {
+		return 0, fmt.Errorf("outbox: relay: %w", err)
+	}
+	rows, err := q.ListUnpublishedOutboxEvents(ctx, int32(limit))
+	if err != nil {
+		return 0, fmt.Errorf("outbox: relay: %w", err)
+	}
+	published, publishErr := 0, error(nil)
+	for _, row := range rows {
+		if publishErr = publish(event(row)); publishErr != nil {
+			break
+		}
+		published++
+	}
+	if published == 0 {
+		return 0, publishErr
+	}
+
+	mark, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+	defer cancel()
+	for _, row := range rows[:published] {
+		last++
+		if err := q.MarkOutboxEventPublished(mark, db.MarkOutboxEventPublishedParams{Seq: row.Seq, PublishedSeq: last}); err != nil {
+			return 0, errors.Join(fmt.Errorf("outbox: relay: mark %s: %w", row.ID, err), publishErr)
+		}
+	}
+	if err := q.SetOutboxRelay(mark, last); err != nil {
+		return 0, errors.Join(fmt.Errorf("outbox: relay: %w", err), publishErr)
+	}
+	if err := tx.Commit(); err != nil {
+		return 0, errors.Join(fmt.Errorf("outbox: relay: commit: %w", err), publishErr)
+	}
+	return published, publishErr
+}
+
+func event(row db.OutboxEvent) events.Event {
+	return events.Event{
+		ID:          row.ID.String(),
+		Type:        row.Type,
+		OrgID:       row.OrgID,
+		Subject:     row.Subject,
+		Actor:       row.Actor,
+		Traceparent: row.Traceparent,
+		Time:        row.EventTime,
+		Data:        row.Data,
+	}
+}
+
+// Unpublished implements events.Stats: how many events wait, and how long the oldest
+// has. A health check can use it.
+func (s *Store) Unpublished(ctx context.Context) (int64, time.Duration, error) {
+	b, err := s.q.OutboxBacklog(ctx)
+	if err != nil {
+		return 0, 0, fmt.Errorf("outbox: %w", err)
+	}
+	return b.Events, time.Duration(b.OldestSeconds * float64(time.Second)), nil
+}
+
+// Published is an event with its number in the order of publishing.
+type Published struct {
+	Seq int64
+	events.Event
+}
+
+// ListPublished returns up to limit published events after the number after, in the
+// orgs (all when none), in the order of publishing: a replay for a service that has
+// missed events, behind an endpoint of the application.
+func (s *Store) ListPublished(ctx context.Context, orgIDs []string, after int64, limit int) ([]Published, error) {
+	rows, err := s.q.ListPublishedOutboxEvents(ctx, db.ListPublishedOutboxEventsParams{
+		After: after, OrgIds: append([]string{}, orgIDs...), RowLimit: int32(limit),
+	})
+	if err != nil {
+		return nil, fmt.Errorf("outbox: %w", err)
+	}
+	out := make([]Published, len(rows))
+	for i, row := range rows {
+		out[i] = Published{Seq: row.PublishedSeq.Int64, Event: event(row)}
+	}
+	return out, nil
+}
+
+// Purge deletes up to limit events that were published more than olderThan ago, and
+// returns how many.
+func (s *Store) Purge(ctx context.Context, olderThan time.Duration, limit int) (int64, error) {
+	n, err := s.q.DeletePublishedOutboxEvents(ctx, db.DeletePublishedOutboxEventsParams{Before: time.Now().Add(-olderThan), RowLimit: int32(limit)})
+	if err != nil {
+		return n, fmt.Errorf("outbox: purge: %w", err)
+	}
+	return n, nil
+}

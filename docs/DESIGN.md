@@ -80,6 +80,7 @@ ix/
 │   ├── auth/                   #   JWT issue/validate, claims
 │   ├── middleware/             #   chi auth/authz/audit middleware
 │   ├── natsx/                  #   NATS connection + natstest, a server for tests
+│   ├── events/                 #   domain events: envelope, outbox relay, durable consumers
 │   ├── pubsub/                 #   in-proc broker + Postgres NOTIFY, Redis and NATS drivers
 │   ├── metric/                 #   Prometheus helpers + error registry
 │   └── util/                   #   env, sql null helpers, parse, rand, password
@@ -275,6 +276,7 @@ block's `runtime.version` advances.
 | `pubsub` | runtime-glue | in-proc, Postgres NOTIFY, Redis or NATS broker; logic in `runtime/pubsub`. |
 | `metrics` | runtime-glue | Prometheus endpoint + error registry; logic in `runtime/metric`. |
 | `jobs` | runtime-glue | Background task queue on Redis (Asynq) or NATS JetStream + worker binary; logic in `runtime/jobs`. |
+| `outbox` | runtime-glue | Domain events written in the caller's transaction, relayed to NATS JetStream in order, consumed once; logic in `runtime/events`. |
 | `jobs-admin` | frontend | Optional dashboard to monitor/manage background jobs. |
 | `admin-cli` | infra | user/role/policy management CLI. |
 | `docker` | infra | multi-service Dockerfiles + air hot-reload. |
