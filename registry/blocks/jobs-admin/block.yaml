@@ -59,7 +59,7 @@ patches:
 hooks:
   post_add:
     - "go mod tidy"
-    - "echo 'Jobs admin added: API mounted at /admin/jobs and closed: put your admin auth middleware in the place of jobsadmin.Closed in internal/api/server/server.go, dashboard at /jobs. Dev proxy for /admin ships with admin-svelte. If the mount patch reported a missing anchor, run `ix upgrade graphql-server admin-svelte`, then `ix add jobs-admin` again.'"
+    - "echo 'Jobs admin added: API mounted at /admin/jobs and closed: put your admin auth middleware in the place of jobsadmin.Closed in internal/api/server/server.go, dashboard at /jobs. The page needs admin-svelte 0.2.0 or later: in an older project run `ix upgrade admin-svelte` first. Dev proxy for /admin ships with admin-svelte. If the mount patch reported a missing anchor, run `ix upgrade graphql-server admin-svelte`, then `ix add jobs-admin` again.'"
   # The patch leaves the line of a project from before 0.2.0 as it is: open.
   post_upgrade:
     - >-

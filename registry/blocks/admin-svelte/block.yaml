@@ -39,8 +39,7 @@ files:
   - { src: app.html,            dest: web/src/app.html,         raw: true }
   - { src: app.css,             dest: web/src/app.css,          raw: true }
   - { src: app.d.ts,            dest: web/src/app.d.ts,         raw: true }
-  - { src: client.ts,           dest: web/src/client.ts,        raw: true, when: AuthBearer }
-  - { src: client.session.ts,   dest: web/src/client.ts,        raw: true, when: AuthSession }
+  - { src: client.ts,           dest: web/src/client.ts,        raw: true }
   # Shared lib you own (auth, gql helper, ui).
   - { src: lib/utils.ts,        dest: web/src/lib/ix/utils.ts,                 raw: true }
   - { src: lib/auth.ts,         dest: web/src/lib/ix/auth.ts,                  raw: true, when: AuthBearer }

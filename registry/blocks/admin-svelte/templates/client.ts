@@ -1,17 +1,17 @@
-import { HoudiniClient } from '$houdini';
-import { getToken, getTenant } from '$lib/ix/auth';
+import { HoudiniClient, type ClientPlugin } from '$houdini';
+import { send } from '$lib/ix/send';
 
-// The Houdini client for the gqlgen API. Every request carries the JWT as a
-// Bearer token and, when an admin has scoped to a tenant, the X-Tenant header
-// the runtime/middleware authz layer reads.
+// Every request of the Houdini client goes through send of $lib/ix/send, which adds
+// what the mode of frontend.auth needs and goes to the sign-in after a 401.
+const auth: ClientPlugin = () => ({
+  beforeNetwork(ctx, { next }) {
+    const fetchFn = ctx.fetch ?? globalThis.fetch;
+    next({ ...ctx, fetch: (url, init) => send(String(url), init, fetchFn) });
+  }
+});
+
+// The Houdini client for the gqlgen API.
 export default new HoudiniClient({
   url: '/query',
-  fetchParams() {
-    const headers: Record<string, string> = {};
-    const token = getToken();
-    if (token) headers['Authorization'] = `Bearer ${token}`;
-    const tenant = getTenant();
-    if (tenant) headers['X-Tenant'] = tenant;
-    return { headers };
-  }
+  plugins: [auth]
 });

@@ -23,6 +23,19 @@ npm run dev          # http://localhost:5173, proxying /query, /admin and /auth 
 - **Per-entity pages** come from `ix add entity --name <x> --frontend`, landing
   under `src/routes/(admin)/<plural>/`.
 
+## On the API
+
+The admin goes to the sign-in when the API answers 401. As generated, a request
+without a session still reaches the resolvers, so wrap the endpoint in
+`internal/api/server/server.go` (`session` is `github.com/appsome/ix/runtime/session`):
+
+```go
+query = login.Protect(session.Require(query))
+```
+
+Your own routes, such as `/admin/jobs` of `jobs-admin`, see the session only behind
+`login.Protect` too: see the README of that block.
+
 ## Development
 
 The dev server passes `/auth` to the API with its own `Host`, so the callback and

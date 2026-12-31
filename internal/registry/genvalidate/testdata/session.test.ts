@@ -91,6 +91,8 @@ describe('session', () => {
     const { ixFetch, ixJson, ApiError } = await api();
     await expect(ixFetch('https://other.example/x')).rejects.toThrow('path of this origin');
     await expect(ixFetch('//other.example/x')).rejects.toThrow('path of this origin');
+    await expect(ixFetch('/\\other.example/x')).rejects.toThrow('path of this origin');
+    await expect(ixFetch('/\t/other.example/x')).rejects.toThrow('path of this origin');
     expect(calls).toHaveLength(0);
 
     answers.push(json(200, { ok: true }));

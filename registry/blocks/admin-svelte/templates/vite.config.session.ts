@@ -11,7 +11,7 @@ export default defineConfig({
       // header stays that of this server, so the callback and the cookie belong to it.
       '/query': 'http://localhost:8080',
       '/admin': 'http://localhost:8080',
-      '/auth': 'http://localhost:8080'
+      '/auth/': 'http://localhost:8080'
     }
   }
 });

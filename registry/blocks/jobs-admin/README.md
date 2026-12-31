@@ -9,7 +9,7 @@ Status: **available**. `ix add jobs-admin` vendors:
   `internal/api/server/server.go`.
 - `web/src/routes/(admin)/jobs/+page.svelte`: the page. It calls the API through
   `$lib/ix/api` of `admin-svelte` 0.2.0, in either mode of `frontend.auth`: run
-  `ix upgrade admin-svelte` before `ix upgrade jobs-admin`.
+  `ix upgrade admin-svelte` before `ix add jobs-admin` or `ix upgrade jobs-admin`.
 
 ## Open it to your admins
 
@@ -33,6 +33,18 @@ func adminOnly(next http.Handler) http.Handler {
 	})
 }
 ```
+
+With `oidc-bff` and `frontend.auth: session`, the page sends the cookie of the
+session. Put the mount below `login := authn.MustNew(database)` and write, with
+`runtimemw "github.com/appsome/ix/runtime/middleware"` among the imports:
+
+```go
+r.With(login.Protect, runtimemw.RequirePerm("jobs.admin")).Mount("/admin/jobs", jobsadmin.MustHandler())
+```
+
+`RequirePerm` answers 401 without a session, which sends the
+page to the sign-in, and 403 unless the principal has the permission. Give it in
+`c.Sessions.Principal` in `internal/authn/hooks.go`.
 
 A project that added this block before version 0.2.0 has the API mounted without
 `Closed`. `ix upgrade` does not change that line, and warns when it still has no

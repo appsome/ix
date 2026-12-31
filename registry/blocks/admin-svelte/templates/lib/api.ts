@@ -16,9 +16,10 @@ type Init = Omit<RequestInit, 'body'> & { body?: BodyInit | object | null };
 
 // ixFetch throws an ApiError when the answer is not 2xx. A plain object or an array
 // as body is sent as JSON. It takes paths of this origin only, so that the cookie and the
-// token never go elsewhere.
+// token never go elsewhere. The URL parser decides, because browsers read /\host and
+// /<tab>/host as //host.
 export async function ixFetch(path: string, init: Init = {}): Promise<Response> {
-  if (!path.startsWith('/') || path.startsWith('//')) {
+  if (!path.startsWith('/') || new URL(path, 'http://a.invalid').host !== 'a.invalid') {
     throw new Error(`ixFetch takes a path of this origin, not ${path}`);
   }
   let { body, ...rest } = init;

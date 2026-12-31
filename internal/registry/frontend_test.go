@@ -121,14 +121,8 @@ func TestInstall_AdminModes(t *testing.T) {
 	if !strings.Contains(read(t, root, authFile), "loadSession") {
 		t.Error("session mode did not get the session version of auth.ts")
 	}
-	// No file of session mode keeps a token or sends the headers of bearer mode. The
-	// files that both modes share stay as they were, comments included.
-	b, _ := LoadBlock("admin-svelte")
-	for _, f := range b.Files {
-		if f.When != "AuthSession" && f.Src != "lib/api.ts" {
-			continue
-		}
-		dest := f.Dest
+	// No file of session mode keeps a token or sends the headers of bearer mode.
+	for dest := range lock.Blocks["admin-svelte"].Files {
 		text := read(t, root, dest)
 		for _, bad := range []string{"localStorage", "sessionStorage", "Authorization", "X-Tenant"} {
 			if strings.Contains(text, bad) {

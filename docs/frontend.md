@@ -49,6 +49,10 @@ Either way, the token store and route guard live in `lib/ix/auth`, and
 `/admin/jobs`, with what the mode needs. A file that differs between the modes
 exists twice in the block and goes to the same place.
 
+The session mode goes to the sign-in when the API answers 401. As generated, `/query`
+lets a request without a session through to the resolvers: the README of the admin
+shows how to wrap it in `session.Require`.
+
 To change the mode of a project, set `frontend.auth` and run
 `ix upgrade admin-svelte`. A file you edited gets conflict markers where it
 differs from the other mode; `ix doctor` warns while the session mode still has
