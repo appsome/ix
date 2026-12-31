@@ -15,6 +15,12 @@ RETURNING *;
 -- name: GetTenant :one
 SELECT * FROM tenants WHERE org_id = $1;
 
+-- name: GetTenantStatus :one
+SELECT status FROM tenants WHERE org_id = $1;
+
+-- name: GetTenantByHostname :one
+SELECT t.* FROM tenants t JOIN tenant_hostnames h ON h.org_id = t.org_id WHERE h.hostname = $1;
+
 -- name: GetTenantForUpdate :one
 SELECT * FROM tenants WHERE org_id = $1 FOR UPDATE;
 

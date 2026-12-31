@@ -570,6 +570,42 @@ func TestAnEntityOfATenant(t *testing.T) {
 	}
 }
 
+func TestATenantIsFoundByItsHostNameAndHasAStatus(t *testing.T) {
+	s := open(t)
+	org, in := doc("org-a", a)
+	in.Hostnames = []string{"a.example.com", "shop.a.example.com"}
+	if _, err := s.Put(ctx, org, in); err != nil {
+		t.Fatal(err)
+	}
+	put(t, s, "org-x", x)
+	for host, want := range map[string]string{
+		"a.example.com": a, "A.Example.com:8443": a, "shop.a.example.com.": a,
+		"x.example.com": "", "example.com": "", "": "", "a.example.com\x00": "", "a.example.com%": "",
+	} {
+		got, err := s.GetByHostname(ctx, host)
+		if want == "" && !errors.Is(err, tenancy.ErrNotFound) || want != "" && (err != nil || got.OrgID != want || len(got.Hostnames) != 2 || got.Slug != "org-a") {
+			t.Errorf("host %q: %+v (%v)", host, got, err)
+		}
+	}
+
+	for org, want := range map[string]tenancy.Status{a: tenancy.StatusActive, strings.ToUpper(a): tenancy.StatusActive, z: "", "no id": ""} {
+		got, err := s.Status(ctx, org)
+		if got != want || (want == "") != errors.Is(err, tenancy.ErrNotFound) {
+			t.Errorf("status of %s: %q (%v)", org, got, err)
+		}
+	}
+	if _, err := s.SetStatus(ctx, a, tenancy.StatusSuspended); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := s.Status(ctx, a); got != tenancy.StatusSuspended || err != nil {
+		t.Errorf("status after a suspension: %q (%v)", got, err)
+	}
+	// A tenant that is not active keeps its host names: the caller looks at the status.
+	if got, err := s.GetByHostname(ctx, "a.example.com"); err != nil || got.Status != tenancy.StatusSuspended {
+		t.Errorf("a suspended tenant by its host: %+v (%v)", got, err)
+	}
+}
+
 // Every query of the entity that reads or changes a row is limited to the orgs.
 func TestEveryQueryOfTheEntityHasTheOrgs(t *testing.T) {
 	queries, err := os.ReadFile("../datastore/queries/gadget.sql")

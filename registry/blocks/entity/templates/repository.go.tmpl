@@ -2,6 +2,8 @@
 // Package {{.Name}} is the repository of the {{.NamePascal}} entity, which belongs
 // to a tenant. Every method works within the orgs the request may see: a row of
 // another org does not exist for it, so it gets sql.ErrNoRows and never "forbidden".
+// The rows of a tenant that is not active can be read, and not made, changed or
+// deleted: that is tenancy.ErrTenantSuspended.
 package {{.Name}}
 
 import (
@@ -13,11 +15,12 @@ import (
 	"{{.Module}}/internal/datastore/pkg/db"
 )
 
-// Scope says which orgs a request may see. The Scope of the tenants store fits
-// (tenancy block).
+// Scope says which orgs a request may see, and which of them may change data. The
+// Scope of the tenants store fits (tenancy block).
 type Scope interface {
 	OrgIDs(ctx context.Context) ([]string, error)
 	TargetOrg(ctx context.Context, requested string) (string, error)
+	CheckWritable(ctx context.Context, orgID string) error
 }
 
 // Repository is the {{.NamePascal}} data-access surface for resolvers.
@@ -72,7 +75,7 @@ func (r *Repository) Count{{.NamePascal}}(ctx context.Context) (int64, error) {
 }
 
 func (r *Repository) Update{{.NamePascal}}(ctx context.Context, id int64, name string) (db.{{.NamePascal}}, error) {
-	orgs, err := r.scope.OrgIDs(ctx)
+	orgs, err := r.writable(ctx, id)
 	if err != nil {
 		return db.{{.NamePascal}}{}, err
 	}
@@ -81,7 +84,7 @@ func (r *Repository) Update{{.NamePascal}}(ctx context.Context, id int64, name s
 
 // Delete{{.NamePascal}} returns sql.ErrNoRows when there is no such row in scope.
 func (r *Repository) Delete{{.NamePascal}}(ctx context.Context, id int64) error {
-	orgs, err := r.scope.OrgIDs(ctx)
+	orgs, err := r.writable(ctx, id)
 	if err != nil {
 		return err
 	}
@@ -90,6 +93,23 @@ func (r *Repository) Delete{{.NamePascal}}(ctx context.Context, id int64) error 
 		err = sql.ErrNoRows
 	}
 	return err
+}
+
+// writable returns the orgs the request may see, when the row is in one of them and
+// the tenant of that org may change data. No such row in scope is sql.ErrNoRows.
+func (r *Repository) writable(ctx context.Context, id int64) ([]string, error) {
+	orgs, err := r.scope.OrgIDs(ctx)
+	if err != nil {
+		return nil, err
+	}
+	row, err := r.q.Get{{.NamePascal}}(ctx, db.Get{{.NamePascal}}Params{ID: id, OrgIds: orgs})
+	if err != nil {
+		return nil, err
+	}
+	if err := r.scope.CheckWritable(ctx, row.OrgID.String()); err != nil {
+		return nil, err
+	}
+	return orgs, nil
 }
 {{else -}}
 // Package {{.Name}} is the repository wrapper for the {{.NamePascal}} entity.

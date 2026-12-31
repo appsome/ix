@@ -118,6 +118,11 @@ func (s *server) putTenant(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	if in.Entitlements != nil {
+		// What is stored must be what an Enforcer can read.
+		if _, err := tenancy.ParseEntitlements(in.Entitlements); err != nil {
+			writeInvalid(w, jsonField("entitlements", err), jsonReason(err))
+			return
+		}
 		// An entitlement document that names an org was made for that org.
 		var owner struct {
 			OrgID *string `json:"org_id"`

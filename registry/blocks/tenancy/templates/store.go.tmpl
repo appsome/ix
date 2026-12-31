@@ -33,8 +33,9 @@ func New(database *sql.DB) *Store {
 	return &Store{db: database, q: db.New(database)}
 }
 
-// Scope answers which orgs a request may see, from its principal and these tenants.
-func (s *Store) Scope() *tenancy.Scoper { return tenancy.NewScoper(s.SubtreeIDs) }
+// Scope answers which orgs a request may see, from its principal and these tenants,
+// and refuses a write to a tenant that is not active.
+func (s *Store) Scope() *tenancy.Scoper { return tenancy.NewScoper(s.SubtreeIDs, s.Status) }
 
 // Put stores the tenant as the platform describes it. The rules:
 //
@@ -245,6 +246,45 @@ func (s *Store) Get(ctx context.Context, orgID string) (tenancy.Tenant, error) {
 		return tenancy.Tenant{}, fmt.Errorf("tenants: get %s: %w", orgID, err)
 	}
 	return tenant(row, hosts), nil
+}
+
+// GetByHostname returns the tenant that has the host name, or tenancy.ErrNotFound.
+// The host is compared as tenancy.NormalizeHost has it, so the Host of a request
+// fits. A tenant keeps its host names when it is not active: look at the status.
+func (s *Store) GetByHostname(ctx context.Context, host string) (tenancy.Tenant, error) {
+	host = tenancy.NormalizeHost(host)
+	if strings.ContainsRune(host, 0) {
+		return tenancy.Tenant{}, tenancy.ErrNotFound // the database takes no such text
+	}
+	row, err := s.q.GetTenantByHostname(ctx, host)
+	if errors.Is(err, sql.ErrNoRows) {
+		return tenancy.Tenant{}, tenancy.ErrNotFound
+	}
+	if err != nil {
+		return tenancy.Tenant{}, fmt.Errorf("tenants: get by host name: %w", err)
+	}
+	hosts, err := s.q.ListTenantHostnames(ctx, row.OrgID)
+	if err != nil {
+		return tenancy.Tenant{}, fmt.Errorf("tenants: get %s: %w", row.OrgID, err)
+	}
+	return tenant(row, hosts), nil
+}
+
+// Status returns the status of the tenant, or tenancy.ErrNotFound. It fits
+// tenancy.StatusOf.
+func (s *Store) Status(ctx context.Context, orgID string) (tenancy.Status, error) {
+	id, err := uuid.Parse(orgID)
+	if err != nil {
+		return "", tenancy.ErrNotFound
+	}
+	status, err := s.q.GetTenantStatus(ctx, id)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", tenancy.ErrNotFound
+	}
+	if err != nil {
+		return "", fmt.Errorf("tenants: status of %s: %w", orgID, err)
+	}
+	return tenancy.Status(status), nil
 }
 
 // SetStatus makes the tenant active, suspended or cancelled, and returns it as it is
