@@ -9,6 +9,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"slices"
 	"strings"
 	"testing"
@@ -16,11 +17,13 @@ import (
 
 	"github.com/appsome/ix/runtime/auth"
 	"github.com/appsome/ix/runtime/auth/authtest"
+	"github.com/appsome/ix/runtime/events"
 	"github.com/appsome/ix/runtime/tenancy"
 	"github.com/appsome/ix/runtime/tenancy/controlplane"
 
 	"example.com/acme/widgets/internal/datastore/pkg/db"
 	"example.com/acme/widgets/internal/datastore/pkg/gadget"
+	"example.com/acme/widgets/internal/outbox"
 )
 
 // platform calls the control plane over the store, as the platform does.
@@ -28,6 +31,7 @@ type platform struct {
 	t       *testing.T
 	handler http.Handler
 	token   string
+	issuer  *authtest.Platform
 }
 
 func newPlatform(t *testing.T, s *Store) *platform {
@@ -37,12 +41,27 @@ func newPlatform(t *testing.T, s *Store) *platform {
 
 func newPlatformOf(t *testing.T, s *Store, manifest controlplane.Manifest) *platform {
 	t.Helper()
+	return newPlatformWith(t, s, manifest, controlplane.Providers{})
+}
+
+func newPlatformWith(t *testing.T, s *Store, manifest controlplane.Manifest, providers controlplane.Providers) *platform {
+	t.Helper()
 	issuer := authtest.NewPlatform(t, "https://platform.test")
-	h, err := controlplane.New(controlplane.Options{Verifier: issuer.Verifier(t, "widgets"), Manifest: manifest, Tenants: s})
+	h, err := controlplane.New(controlplane.Options{Verifier: issuer.Verifier(t, "widgets"), Manifest: manifest, Tenants: s, Providers: providers})
 	if err != nil {
 		t.Fatal(err)
 	}
-	return &platform{t, h, issuer.ServiceToken(t, "widgets", "console", "widgets.tenant.manage")}
+	return &platform{t, h, issuer.ServiceToken(t, "widgets", "console", "widgets.tenant.manage"), issuer}
+}
+
+// reaching gives the platform the token of a service whose org is org, with the
+// tenants below it when below is set.
+func (p *platform) reaching(org string, below bool) {
+	req := auth.SignRequest{Subject: "svc:console", Audience: "widgets", OrgID: org, Perms: []string{"widgets.tenant.manage"}}
+	if below {
+		req.OrgScope = auth.OrgScopeSubtree
+	}
+	p.token = p.issuer.Token(p.t, req)
 }
 
 // call returns the status, the body as a document, and the ETag.
@@ -401,6 +420,289 @@ func TestThePlatformReadsTheEntitlements(t *testing.T) {
 	}
 }
 
+// jobs is the provider of the data jobs of a test: it has one job.
+type jobs struct {
+	job     controlplane.DataJob
+	err     error
+	calls   int
+	inPurge func() // runs while the purge is asked for
+}
+
+func (j *jobs) Export(context.Context, string, controlplane.ExportRequest) (controlplane.DataJob, error) {
+	return controlplane.DataJob{}, controlplane.ErrNotOffered
+}
+
+func (j *jobs) Archive(context.Context, string, controlplane.ArchiveRequest) (controlplane.DataJob, error) {
+	return controlplane.DataJob{}, controlplane.ErrNotOffered
+}
+
+func (j *jobs) Job(context.Context, string, string) (controlplane.DataJob, error) {
+	return j.job, j.err
+}
+
+func (j *jobs) Purge(ctx context.Context, tx *sql.Tx, org, _ string) (controlplane.DataJob, error) {
+	j.calls++
+	// The job is queued in the transaction of the purge.
+	if _, err := tx.ExecContext(ctx, `INSERT INTO gadgets (org_id, name) VALUES ($1, 'the job of the purge')`, org); err != nil {
+		return controlplane.DataJob{}, err
+	}
+	if j.inPurge != nil {
+		j.inPurge()
+	}
+	return j.job, j.err
+}
+
+func TestThePlatformPurgesATenant(t *testing.T) {
+	s := open(t)
+	const job = "0193b2c4-1f2e-7c3d-8a4b-0000000000aa"
+	work := &jobs{job: controlplane.DataJob{ID: job, Kind: controlplane.JobPurge, Status: controlplane.JobQueued, RequestedBy: "svc:console", CreatedAt: time.Now()}}
+	p := newPlatformWith(t, s, Manifest("widgets"), controlplane.Providers{DataJobs: work})
+	named := `, "org_key": "acme", "hostnames": ["shop.acme.example"], "parties": [{"name": "Acme"}]`
+	p.want("PUT", "/tenants/"+a, body("org-a", named, a), 200, "", "")
+	p.want("PUT", "/tenants/"+b, body("org-b", `, "hostnames": ["b.acme.example"]`, a, b), 200, "", "")
+	purge := "/tenants/" + a + "?mode=purge"
+	status := func(org string) tenancy.Status { t.Helper(); return get(t, s, org).Status }
+	queued := func() (n int) {
+		t.Helper()
+		if err := s.db.QueryRow(`SELECT count(*) FROM gadgets WHERE name = 'the job of the purge'`).Scan(&n); err != nil {
+			t.Fatal(err)
+		}
+		return n
+	}
+
+	// Only a cancelled tenant is purged, and what the service does not offer is 501.
+	p.want("DELETE", purge, "", 409, "error", "tenant_not_cancelled")
+	p.want("DELETE", "/tenants/"+z+"?mode=purge", "", 404, "error", "tenant_not_found")
+	p.want("POST", "/tenants/"+a+":export", "", 501, "error", "not_implemented")
+	p.want("POST", "/tenants/"+a+":cancel", "", 200, "status", "cancelled")
+	p.want("POST", "/tenants/"+a+":archive", "", 501, "error", "not_implemented")
+
+	// A purge that the service refuses, or cannot take, changes nothing.
+	for _, refusal := range []error{&controlplane.Refusal{Status: 409, Code: "archive_required"}, errors.New("the queue is down")} {
+		work.err = refusal
+		if got, _, _ := p.call("DELETE", purge, ""); got < 400 || status(a) != tenancy.StatusCancelled {
+			t.Fatalf("a purge that ended with %v: %d, and the tenant is %s", refusal, got, status(a))
+		}
+	}
+	work.err = nil
+	if work.calls != 2 || queued() != 0 {
+		t.Fatalf("the service was asked %d times, and %d jobs of a refused purge are left", work.calls, queued())
+	}
+
+	// While the service is asked, the status of the tenant waits, and a row that
+	// refers to the tenant does not.
+	resumed := make(chan int, 1)
+	work.inPurge = func() {
+		wait, cancel := context.WithTimeout(ctx, 5*time.Second)
+		defer cancel()
+		if _, err := s.db.ExecContext(wait, `INSERT INTO gadgets (org_id, name) VALUES ($1, 'made during the purge')`, a); err != nil {
+			t.Errorf("a row of the tenant during its purge: %v", err)
+		}
+		go func() {
+			got, _, _ := p.call("POST", "/tenants/"+a+":resume", "")
+			resumed <- got
+		}()
+		select {
+		case got := <-resumed:
+			t.Errorf("a resume did not wait for the purge: %d", got)
+			resumed <- got
+		case <-time.After(300 * time.Millisecond):
+		}
+	}
+	if doc := p.want("DELETE", purge, "", 202, "kind", "purge"); doc["id"] != job || doc["org_id"] != a || status(a) != tenancy.StatusPurging || queued() != 1 {
+		t.Fatalf("the purge: %v, the tenant is %s, and %d jobs are queued", doc, status(a), queued())
+	}
+	if got := <-resumed; got != 404 {
+		t.Fatalf("the resume that waited for the purge: %d", got)
+	}
+	work.inPurge = nil
+
+	// The same request again is the same job. The tenant is gone for the platform;
+	// its job is read, and the tenant below it is as it was.
+	p.want("DELETE", purge, "", 202, "id", job)
+	p.want("POST", "/tenants/"+a+":resume", "", 404, "error", "tenant_not_found")
+	p.want("PUT", "/tenants/"+a, body("org-a", "", a), 409, "error", "tenant_purged")
+	p.want("GET", "/tenants/"+a+"/jobs/"+job, "", 200, "org_id", a)
+	if status(a) != tenancy.StatusPurging || status(b) != tenancy.StatusActive {
+		t.Fatalf("a is %s and b is %s", status(a), status(b))
+	}
+
+	// The worker that deleted the data says so, also twice.
+	for range 2 {
+		if err := s.Purged(ctx, a); err != nil || status(a) != tenancy.StatusPurged {
+			t.Fatalf("Purged: %v, and the tenant is %s", err, status(a))
+		}
+	}
+	// What named the tenant went with its data, and another tenant can have it. The row
+	// stays, with a slug that no put can ask for.
+	if got := get(t, s, a); got.Slug != "purged-"+strings.ReplaceAll(a, "-", "") || got.OrgKey != "" || string(got.Parties) != "[]" || len(got.Hostnames) != 0 {
+		t.Fatalf("what is left of a purged tenant: slug %q, org key %q, parties %s, hostnames %v", got.Slug, got.OrgKey, got.Parties, got.Hostnames)
+	}
+	if _, err := s.GetByHostname(ctx, "shop.acme.example"); !errors.Is(err, tenancy.ErrNotFound) {
+		t.Fatalf("the hostname of a purged tenant finds: %v", err)
+	}
+	p.want("PUT", "/tenants/"+c, body("org-a", named, c), 200, "status", "active")
+	// The platform asks again before the job says that it is done: the tenant stays
+	// purged.
+	if p.want("DELETE", purge, "", 202, "id", job); status(a) != tenancy.StatusPurged {
+		t.Fatalf("a purged tenant whose job is %s is %s", work.job.Status, status(a))
+	}
+	work.job.Status = controlplane.JobSucceeded
+	purgedAt := get(t, s, a).UpdatedAt
+	p.want("DELETE", purge, "", 200, "status", "succeeded")
+	p.want("GET", "/tenants/"+a+"/jobs/"+job, "", 200, "status", "succeeded")
+	if got := get(t, s, a); got.Status != tenancy.StatusPurged || !got.UpdatedAt.Equal(purgedAt) {
+		t.Fatalf("a purged tenant that was asked to be purged is %s, changed at %s and not at %s", got.Status, got.UpdatedAt, purgedAt)
+	}
+	// Purged is for a tenant that is being purged, and for no other.
+	if err := s.Purged(ctx, b); err == nil || errors.Is(err, tenancy.ErrNotFound) || status(b) != tenancy.StatusActive {
+		t.Fatalf("Purged of an active tenant: %v, and it is %s", err, status(b))
+	}
+	if err := s.Purged(ctx, z); !errors.Is(err, tenancy.ErrNotFound) {
+		t.Fatalf("Purged of no tenant: %v", err)
+	}
+	if err := s.Purged(ctx, "nobody"); !errors.Is(err, tenancy.ErrNotFound) {
+		t.Fatalf("Purged of no org: %v", err)
+	}
+
+	// A job that is done when it is asked for: the tenant is purged at once. A purge
+	// whose job is queued in its transaction needs one connection.
+	s.db.SetMaxOpenConns(1)
+	p.want("POST", "/tenants/"+b+":cancel", "", 200, "", "")
+	if p.want("DELETE", "/tenants/"+b+"?mode=purge", "", 200, "status", "succeeded"); status(b) != tenancy.StatusPurged {
+		t.Fatalf("after a purge that was done at once the tenant is %s", status(b))
+	}
+	// Its names are free as well.
+	p.want("PUT", "/tenants/"+x, body("org-b", `, "hostnames": ["b.acme.example"]`, x), 200, "status", "active")
+	// A tenant that is being purged still has its names: its data is not deleted yet.
+	work.job.Status = controlplane.JobQueued
+	p.want("POST", "/tenants/"+c+":cancel", "", 200, "", "")
+	p.want("DELETE", "/tenants/"+c+"?mode=purge", "", 202, "", "")
+	if got := get(t, s, c); got.Status != tenancy.StatusPurging || got.Slug != "org-a" || got.OrgKey != "acme" || len(got.Hostnames) != 1 {
+		t.Fatalf("a tenant that is being purged: %s, slug %q, org key %q, hostnames %v", got.Status, got.Slug, got.OrgKey, got.Hostnames)
+	}
+}
+
+// openOutbox makes the tables of the outbox block in a schema of this test, because
+// the tests of the outbox run at the same time and make their own. The store reads
+// and writes there.
+func openOutbox(t *testing.T) (*outbox.Store, *sql.DB) {
+	t.Helper()
+	dsn := os.Getenv("IX_TEST_DSN")
+	switch {
+	case !strings.Contains(dsn, "://"):
+		dsn += " search_path=tenants_replay"
+	case strings.Contains(dsn, "?"):
+		dsn += "&search_path=tenants_replay"
+	default:
+		dsn += "?search_path=tenants_replay"
+	}
+	database, err := sql.Open("postgres", dsn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { database.Close() })
+	schema, err := os.ReadFile("../datastore/schema.sql")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var code []string
+	for _, line := range strings.Split(string(schema), "\n") {
+		if !strings.HasPrefix(strings.TrimSpace(line), "--") {
+			code = append(code, line)
+		}
+	}
+	ddl := "DROP SCHEMA IF EXISTS tenants_replay CASCADE; CREATE SCHEMA tenants_replay;"
+	for _, statement := range strings.Split(strings.Join(code, "\n"), ";") {
+		if strings.Contains(statement, "outbox_") {
+			ddl += statement + ";"
+		}
+	}
+	if _, err := database.Exec(ddl); err != nil {
+		t.Fatal(err)
+	}
+	return outbox.New(database), database
+}
+
+// The replay of the control plane is the outbox: what the relay published, as it
+// published it, of the orgs that the token reaches.
+func TestThePlatformReplaysTheEvents(t *testing.T) {
+	s := open(t)
+	tree(t, s)
+	log, database := openOutbox(t)
+	p := newPlatformWith(t, s, Manifest("widgets"), controlplane.Providers{Events: log})
+
+	record := func(org, typ string, n int) {
+		t.Helper()
+		tx, err := database.Begin()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := log.AppendNew(events.WithActor(ctx, "user:1"), tx, typ, org, map[string]any{"n": n, "note": "<b> & more"}); err != nil {
+			t.Fatal(err)
+		}
+		if err := tx.Commit(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// x is no org below a.
+	for i, e := range [][2]string{{a, "gadget.made"}, {b, "gadget.made"}, {x, "gadget.made"}, {d, "gadget.lost"}, {a, "gadget.made"}, {c, "gadget.made"}} {
+		record(e[0], e[1], i+1)
+	}
+	var sent []string // what the relay publishes, in the order of publishing
+	if n, err := log.RelayBatch(ctx, 10, func(e events.Event) error {
+		message, err := json.Marshal(events.Envelope("widgets", e))
+		sent = append(sent, string(message))
+		return err
+	}); n != 6 || err != nil {
+		t.Fatal(n, err)
+	}
+	record(a, "gadget.made", 7) // not published: no replay has it
+
+	page := func(query string, want ...int) string {
+		t.Helper()
+		req := httptest.NewRequest("GET", controlplane.BasePath+"/events"+query, nil)
+		req.Header.Set("Authorization", "Bearer "+p.token)
+		rec := httptest.NewRecorder()
+		p.handler.ServeHTTP(rec, req)
+		var got struct {
+			Events     []json.RawMessage `json:"events"`
+			NextCursor string            `json:"next_cursor"`
+		}
+		if err := json.Unmarshal(rec.Body.Bytes(), &got); err != nil || rec.Code != 200 || len(got.Events) != len(want) {
+			t.Fatalf("GET /events%s: %d %s (%v), want the events %v", query, rec.Code, rec.Body, err, want)
+		}
+		for i, n := range want {
+			if string(got.Events[i]) != sent[n-1] {
+				t.Fatalf("GET /events%s: event %d is %s, and event %d was published as %s", query, i, got.Events[i], n, sent[n-1])
+			}
+		}
+		return got.NextCursor
+	}
+
+	// A token without an org reaches nothing.
+	if next := page("?after=2"); next != "2" {
+		t.Fatalf("the cursor of a token without an org: %s", next)
+	}
+	p.reaching(a, true)
+	cursors := []string{page("?limit=2", 1, 2), page("?limit=2&after=2", 4, 5), page("?limit=2&after=5", 6), page("?limit=2&after=6")}
+	if !slices.Equal(cursors, []string{"2", "5", "6", "6"}) {
+		t.Fatalf("the cursors of the pages: %v", cursors)
+	}
+	page("", 1, 2, 4, 5, 6)
+	page("?type=gadget.lost", 4)
+	page("?type=widgets.gadget.lost&type=gadget.made&after=1", 2, 4, 5, 6)
+	page("?type=gadget.sold")
+	// Without the scope subtree a token reaches its org alone, also one that is no
+	// tenant here.
+	p.reaching(a, false)
+	page("", 1, 5)
+	p.reaching(x, true)
+	page("", 3)
+	p.reaching(z, true)
+	page("")
+}
+
 func TestStartControlPlane(t *testing.T) {
 	s := open(t)
 	issuer := authtest.NewPlatform(t, "https://platform.test")
@@ -442,8 +744,8 @@ func TestStartControlPlane(t *testing.T) {
 	if !strings.HasPrefix(cp.Addr, "127.0.0.1:") {
 		t.Fatalf("it listens on %s, and CONTROL_ADDR is 127.0.0.1:0", cp.Addr)
 	}
-	get := func(token string) (int, string) {
-		req, _ := http.NewRequest("GET", "http://"+cp.Addr+controlplane.BasePath+"/health", nil)
+	get := func(token string, path ...string) (int, string) {
+		req, _ := http.NewRequest("GET", "http://"+cp.Addr+controlplane.BasePath+strings.Join(append(path, "/health")[:1], ""), nil)
 		if token != "" {
 			req.Header.Set("Authorization", "Bearer "+token)
 		}
@@ -463,6 +765,10 @@ func TestStartControlPlane(t *testing.T) {
 	}
 	if status, raw := get(issuer.ServiceToken(t, "widgets", "console", "widgets.tenant.manage")); status != 200 || !strings.Contains(raw, `"database"`) {
 		t.Fatalf("health: %d %s", status, raw)
+	}
+	// It has the providers of providers.go, which are none until the service sets one.
+	if status, raw := get(issuer.ServiceToken(t, "widgets", "console", "widgets.tenant.manage"), "/events"); status != 501 {
+		t.Fatalf("the replay of a service without a provider: %d %s", status, raw)
 	}
 	// The address is taken: a second one says so and does not run without a listener.
 	t.Setenv("CONTROL_ADDR", cp.Addr)

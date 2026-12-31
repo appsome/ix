@@ -1,0 +1,25 @@
+package tenants
+
+import (
+	"database/sql"
+
+	"github.com/appsome/ix/runtime/tenancy/controlplane"
+)
+
+// Providers answer the calls of the control plane that only {{.Module}} can: what a
+// tenant owns and uses, the jobs on its data, the replay of its events and the
+// transfer of a resource. This file is yours. A call whose provider is not set
+// answers 501; the README of the tenancy block says what each provider has to do.
+func Providers(database *sql.DB, store *Store) controlplane.Providers {
+	return controlplane.Providers{
+		// With the outbox block, the replay of the events it published:
+		// Events: outbox.New(database),
+		//
+		// Inventory: ..., // controlplane.Inventory: the resources of a tenant
+		// Usage:     ..., // controlplane.Usage: the facts that billing counts
+		// DataJobs:  ..., // controlplane.DataJobs: export, archive and purge
+		//                 // (the worker of a purge deletes only while store.Status
+		//                 // says "purging", and calls store.Purged when it is done)
+		// Transfers: ..., // controlplane.Transfers: a resource moves to another org
+	}
+}

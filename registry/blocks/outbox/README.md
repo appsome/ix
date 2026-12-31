@@ -56,8 +56,14 @@ The data is published byte for byte as it was appended.
   the relay ran between the two commits. Events about one thing keep their order
   when the transactions lock that thing, as an `UPDATE` of its row does.
 - **`published_seq` has no gaps** and grows in the order of publishing.
-  `ListPublished(ctx, orgIDs, after, limit)` pages by it and never skips an event; put
-  it behind an endpoint for a service that must catch up after the stream forgot.
+  `ListPublished(ctx, events.Replay{After: n, Limit: 100})` pages by it and never
+  skips an event, of some orgs or types when the replay names them. It also returns
+  the number to ask `After` next. After a page that is not full that is the number
+  of the event published last, whatever its org and type, so that a caller who
+  waits for rare events does not read the same rows at every call. It is the replay
+  for a service that must catch up after the stream forgot: with the `tenancy` block,
+  set it as `Events` in `internal/tenants/providers.go`, and the control plane
+  serves it as `GET /events`.
 - The gauges `events_unpublished` and `events_oldest_unpublished_seconds`, and
   `Store.Unpublished`, show a relay that is behind.
 

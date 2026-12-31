@@ -508,6 +508,12 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/Error'
+        '413':
+          description: The body is too large
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
         '501':
           $ref: '#/components/responses/NotImplemented'
         '503':
@@ -736,8 +742,9 @@ paths:
           $ref: '#/components/responses/Forbidden'
         '404':
           description: |
-            There is no such resource in the org of the URN (also when that org is a
-            tenant that is being purged or is purged), or the action is not `transfer`
+            `resource_not_found`: there is no such resource in the org of the URN (also
+            when that org is no tenant, or a tenant that is being purged or is purged).
+            `not_found`: the action is not `transfer`.
           content:
             application/json:
               schema:
@@ -749,6 +756,12 @@ paths:
             purged or purged. `entitlement_exceeded`: the resource would take the target
             beyond a limit. A service may refuse for reasons of its own, each with an
             error of its own.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '413':
+          description: The body is too large
           content:
             application/json:
               schema:
@@ -1058,7 +1071,7 @@ components:
             $ref: '#/components/schemas/CloudEvent'
         next_cursor:
           type: string
-          description: The cursor of the next page - the cursor after the last event of this page, or the cursor of the request when this page has no events
+          description: The cursor of the next page. It is the cursor after the last event of this page, or a later one when the page is not full - the service may skip events that the request did not ask for. It is never before the cursor of the request.
     CloudEvent:
       type: object
       description: A domain event, the CloudEvents 1.0 JSON envelope that was published

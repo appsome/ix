@@ -57,10 +57,11 @@ func StartControlPlane(ctx context.Context, database *sql.DB, store *Store) (*Co
 		return nil, fmt.Errorf("tenants: control plane: set AUTH_ISSUER and AUTH_AUDIENCE: %w", err)
 	}
 	handler, err := controlplane.New(controlplane.Options{
-		Verifier: verifier,
-		Manifest: Manifest(util.GetEnv("TENANCY_PRODUCT", os.Getenv("EVENTS_PRODUCT"))),
-		Tenants:  store,
-		Checks:   map[string]func(context.Context) error{"database": database.PingContext},
+		Verifier:  verifier,
+		Manifest:  Manifest(util.GetEnv("TENANCY_PRODUCT", os.Getenv("EVENTS_PRODUCT"))),
+		Tenants:   store,
+		Providers: Providers(database, store),
+		Checks:    map[string]func(context.Context) error{"database": database.PingContext},
 	})
 	if err != nil {
 		// The product (TENANCY_PRODUCT), or the config schema of the manifest.
