@@ -250,9 +250,9 @@ func TestListPublishedAndPurge(t *testing.T) {
 	if n, err := s.RelayBatch(ctx, 3, sent); n != 3 || err != nil {
 		t.Fatal(n, err)
 	}
-	list := func(orgs []string, after int64, limit int) []Published {
+	list := func(orgs []string, after int64, limit int, types ...string) []events.Published {
 		t.Helper()
-		got, err := s.ListPublished(ctx, orgs, after, limit)
+		got, err := s.ListPublished(ctx, events.Replay{After: after, Limit: limit, OrgIDs: orgs, Types: types})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -274,6 +274,12 @@ func TestListPublishedAndPurge(t *testing.T) {
 	}
 	if got := list([]string{"c"}, 0, 10); len(got) != 0 {
 		t.Errorf("org c: %+v", got)
+	}
+	if got := list(nil, 0, 10, "thing.lost", "thing.made"); len(got) != 3 {
+		t.Errorf("two types, of which one has events: %+v", got)
+	}
+	if got := list([]string{"a"}, 0, 10, "thing.lost"); len(got) != 0 {
+		t.Errorf("a type without events: %+v", got)
 	}
 
 	if _, err := s.db.Exec("UPDATE outbox_events SET published_at = now() - interval '2 hours' WHERE published_seq <= 2"); err != nil {

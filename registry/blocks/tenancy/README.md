@@ -10,11 +10,12 @@ Status: **available**. `ix add tenancy` vendors:
 - the tables `tenants` and `tenant_hostnames` in `schema.sql`, and their queries. Run
   `ix migrate new tenants` and `ix generate` afterwards.
 - `internal/tenants`: `Store` (`Put`, `Get`, `GetByHostname`, `Status`, `SetStatus`,
-  `SubtreeIDs`, `InSubtree`, `Parents`) and `Scope`, which answers which orgs a
-  request may see, and which of them may change data.
+  `Purge`, `Purged`, `SubtreeIDs`, `InSubtree`, `Parents`) and `Scope`, which answers
+  which orgs a request may see, and which of them may change data.
 - the control plane: the API that the platform provisions and manages the tenants
   with, on a listener of its own (`internal/tenants/controlplane.go`, started from
-  `cmd/api/main.go`), and `internal/tenants/manifest.go`, which is yours.
+  `cmd/api/main.go`), and `internal/tenants/manifest.go` and
+  `internal/tenants/providers.go`, which are yours.
 - the scalar `UUID` in the GraphQL schema, for the id of an org.
 - `tenancy.Memo` on the GraphQL endpoint, so that a request asks for its orgs once.
 
@@ -100,8 +101,10 @@ comes with an upgrade of the runtime.
 | `POST /tenants/{orgId}:suspend`, `:resume`, `:cancel` | `Store.SetStatus` |
 | `GET /tenants/{orgId}/entitlements` | the stored entitlements, with their version as the `ETag` |
 
-The other calls of the document (purge, inventory, usage, export, archive, data jobs,
-events, transfer) answer 501 `not_implemented` for now.
+The other calls of the document (inventory, usage, export, archive, data jobs, purge,
+events, transfer) are about what only your service knows. Each answers 501
+`not_implemented` until you give it a provider: see "What only the service can
+answer" below.
 
 Only a service of the platform gets an answer: a token whose subject starts with
 `svc:` and that has the permission `<product>.tenant.manage`. A user, or a service
@@ -144,6 +147,63 @@ the port a Service of its own, `<name>-control`, and a NetworkPolicy that lets i
 only the pods of `controlPlane.allowFrom`; with an empty list nobody reaches it.
 Every other port of the pods stays as open as it was, which needs Kubernetes 1.25
 and a network plugin that knows `endPort`. Keep the port out of every Ingress.
+
+## What only the service can answer
+
+Eight calls of the control plane need code of yours. Set a provider for them in
+`internal/tenants/providers.go`; the control plane checks the request, asks the
+provider, and answers in the shapes of the OpenAPI document. The interfaces are in
+`runtime/tenancy/controlplane`.
+
+| Provider | Calls | What it does |
+|---|---|---|
+| `Inventory` | `GET /tenants/{orgId}/inventory` | a page of the resources of one type that the org itself owns, and their count |
+| `Usage` | `GET /tenants/{orgId}/usage` | what the org used of a meter on one UTC day, a row for each subject |
+| `DataJobs` | `POST /tenants/{orgId}:export`, `:archive`, `GET /tenants/{orgId}/jobs/{jobId}`, `DELETE /tenants/{orgId}?mode=purge` | queues an export, an archive or the purge, and reads a job. A worker of yours does the work |
+| `Events` | `GET /events` | the events that the service published, after a cursor |
+| `Transfers` | `POST /resources/{urn}:transfer` | moves a resource to another tenant, in one transaction |
+
+```go
+func Providers(database *sql.DB, store *Store) controlplane.Providers {
+    return controlplane.Providers{
+        Events:    outbox.New(database), // the outbox block is the replay
+        Inventory: invoices{db.New(database)},
+    }
+}
+```
+
+- **What the control plane checks first.** The tenant is there, and is not being
+  purged. A type of the inventory, or of a transferred resource, is one of the
+  `Resources` of the manifest, and a meter one of its `Meters`: name them in
+  `manifest.go`. Limits, cursors and dates have the form of the document. An archive
+  is for a cancelled tenant; a transfer goes from a tenant to an active one.
+- **To refuse a request**, return a `*controlplane.Refusal` with the status, a code
+  and a message: `&controlplane.Refusal{Status: 409, Code: "archive_required",
+  Message: "archive the tenant first"}`. The status must be one that the document
+  has for the call. `ErrInvalidCursor`, `ErrExpiredDate`, `ErrJobNotFound`,
+  `ErrResourceNotFound`, `ErrUnsupportedType` and `ErrNotOffered` (501, for a
+  provider that does a part of its calls) are ready. Every other error is a 500, and
+  its text goes to the log alone.
+- **Events** are the JSON that the relay published, byte for byte. `EVENTS_PRODUCT`
+  and `TENANCY_PRODUCT` must be the same product, or the replay names another one
+  than the stream.
+- **Events and the inventory look at the org of the token**: they answer for that org
+  and, with the org scope `subtree`, for the tenants below it. A token without an org
+  gets no events, and 404 for an inventory. The other calls need the permission
+  alone.
+- **A purge** deletes data, and the block has no code that does: `DataJobs.Purge`
+  queues a job of yours and answers with it. The control plane calls it only for a
+  cancelled tenant, inside `Store.Purge`: the row of the tenant is locked meanwhile,
+  so that nothing resumes it, and the tenant is `purging` when the job was taken.
+  Do not write to the row of the tenant in `Purge`; the call holds one connection to
+  the database while yours uses another. A tenant that is being purged
+  cannot be put, suspended or resumed, and its users cannot change data; they can
+  still read what is left. When your worker has deleted everything, it calls
+  `tenantStore.Purged(ctx, orgID)`: the tenant is `purged`, and its row stays. `Purge`
+  is asked again when the platform repeats the call: answer with the job that is
+  queued or running, or with the one that succeeded.
+- An export, an archive and a purge get the subject of the caller as `RequestedBy`.
+  The control plane logs who asked for them, and who transferred what.
 
 ## The config of a tenant
 

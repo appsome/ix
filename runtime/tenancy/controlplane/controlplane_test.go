@@ -47,6 +47,8 @@ const (
 // fakeTenants answers with what a test put in it and notes what it was asked.
 type fakeTenants struct {
 	tenant   tenancy.Tenant
+	byID     map[string]tenancy.Tenant // when set, the tenants that there are
+	below    []string                  // the tenants below the org of a token
 	err      error
 	put      tenancy.PutInput
 	status   tenancy.Status
@@ -62,7 +64,36 @@ func (f *fakeTenants) Put(ctx context.Context, orgID string, in tenancy.PutInput
 	return tenancy.PutResult{Tenant: f.tenant}, f.err
 }
 
-func (f *fakeTenants) Get(context.Context, string) (tenancy.Tenant, error) { return f.tenant, f.err }
+func (f *fakeTenants) Get(_ context.Context, orgID string) (tenancy.Tenant, error) {
+	if f.byID == nil {
+		return f.tenant, f.err
+	}
+	t, ok := f.byID[orgID]
+	if !ok {
+		return t, tenancy.ErrNotFound
+	}
+	return t, f.err
+}
+
+func (f *fakeTenants) SubtreeIDs(context.Context, string) ([]string, error) { return f.below, f.err }
+
+// Purge does what the store of the tenancy block does, without a lock.
+func (f *fakeTenants) Purge(ctx context.Context, _ string, start func(context.Context) (bool, error)) error {
+	switch {
+	case f.err != nil:
+		return f.err
+	case f.tenant.Status != tenancy.StatusCancelled && !f.tenant.Status.Gone():
+		return tenancy.ErrNotCancelled
+	}
+	done, err := start(ctx)
+	if err != nil {
+		return err
+	}
+	if f.tenant.Status = tenancy.StatusPurging; done {
+		f.tenant.Status = tenancy.StatusPurged
+	}
+	return nil
+}
 
 func (f *fakeTenants) SetStatus(_ context.Context, orgID string, status tenancy.Status) (tenancy.Tenant, error) {
 	f.calls++
@@ -72,30 +103,41 @@ func (f *fakeTenants) SetStatus(_ context.Context, orgID string, status tenancy.
 }
 
 type plane struct {
-	t       *testing.T
-	handler http.Handler
-	tenants *fakeTenants
-	token   string
-	spec    *specDoc
-	log     *bytes.Buffer // what the control plane logged
+	t        *testing.T
+	handler  http.Handler
+	tenants  *fakeTenants
+	token    string
+	spec     *specDoc
+	log      *bytes.Buffer // what the control plane logged
+	platform *authtest.Platform
 }
 
 func newPlane(t *testing.T, checks map[string]func(context.Context) error) *plane {
 	t.Helper()
+	return newPlaneWith(t, Providers{}, checks)
+}
+
+// newPlaneWith is a control plane of a service with providers. Its token has no org.
+func newPlaneWith(t *testing.T, providers Providers, checks map[string]func(context.Context) error) *plane {
+	t.Helper()
 	platform := authtest.NewPlatform(t, "https://platform.test")
-	tenants := &fakeTenants{tenant: tenancy.Tenant{Status: tenancy.StatusActive, UpdatedAt: time.Now()}}
+	tenants := &fakeTenants{tenant: tenancy.Tenant{OrgID: org, Status: tenancy.StatusActive, UpdatedAt: time.Now()}}
 	var log bytes.Buffer
 	h, err := New(Options{
 		Verifier: platform.Verifier(t, audience),
-		Manifest: Manifest{Product: "billing", Service: "billing-api", Version: "1.2.3", ConfigSchema: json.RawMessage(configSchema)},
-		Tenants:  tenants,
-		Checks:   checks,
-		Logger:   slog.New(slog.NewTextHandler(&log, nil)),
+		Manifest: Manifest{
+			Product: "billing", Service: "billing-api", Version: "1.2.3", ConfigSchema: json.RawMessage(configSchema),
+			Resources: []string{"invoice"}, Meters: []Meter{{Key: "billing.active_seats", Unit: "seat", Aggregation: "max"}},
+		},
+		Tenants:   tenants,
+		Providers: providers,
+		Checks:    checks,
+		Logger:    slog.New(slog.NewTextHandler(&log, nil)),
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	return &plane{t, h, tenants, platform.ServiceToken(t, audience, "console", "billing.tenant.manage"), loadSpec(t), &log}
+	return &plane{t, h, tenants, platform.ServiceToken(t, audience, "console", "billing.tenant.manage"), loadSpec(t), &log, platform}
 }
 
 // call sends the request with the token of the platform and checks the answer against
@@ -373,10 +415,13 @@ func TestManifest(t *testing.T) {
 		t.Fatalf("manifest %v", doc)
 	}
 	// Lists that the service left out are empty lists, and no nulls.
-	for _, list := range []string{"resources", "permissions", "events", "meters"} {
+	for _, list := range []string{"permissions", "events"} {
 		if got, ok := doc[list].([]any); !ok || len(got) != 0 {
 			t.Errorf("%s is %v", list, doc[list])
 		}
+	}
+	if got, _ := doc["resources"].([]any); len(got) != 1 || got[0] != "invoice" {
+		t.Errorf("resources is %v", doc["resources"])
 	}
 }
 
@@ -646,6 +691,7 @@ func loadSpec(t *testing.T) *specDoc {
 	if err := yaml.Unmarshal(Spec(), &s.doc); err != nil {
 		t.Fatal(err)
 	}
+	nullable(s.doc)
 	// Through JSON, so that the document has the types the validator expects.
 	raw, err := json.Marshal(s.doc)
 	if err != nil {
@@ -660,6 +706,23 @@ func loadSpec(t *testing.T) *specDoc {
 		t.Fatal(err)
 	}
 	return &s
+}
+
+// nullable turns the "nullable" of OpenAPI 3.0 into a type that JSON Schema knows.
+func nullable(node any) {
+	switch node := node.(type) {
+	case map[string]any:
+		if typ, ok := node["type"].(string); ok && node["nullable"] == true {
+			node["type"] = []any{typ, "null"}
+		}
+		for _, child := range node {
+			nullable(child)
+		}
+	case []any:
+		for _, child := range node {
+			nullable(child)
+		}
+	}
 }
 
 // check fails the test when the spec does not have the status for the operation, or

@@ -12,7 +12,6 @@ import (
 
 	"github.com/go-chi/chi/v5"
 
-	"github.com/appsome/ix/runtime/auth"
 	"github.com/appsome/ix/runtime/tenancy"
 )
 
@@ -160,11 +159,7 @@ func (s *server) putTenant(w http.ResponseWriter, r *http.Request) {
 
 // wrote notes which service changed a tenant, and what the tenant is like then.
 func (s *server) wrote(r *http.Request, action string, t tenancy.Tenant) {
-	by := ""
-	if p, ok := auth.PrincipalFrom(r.Context()); ok {
-		by = p.Subject
-	}
-	s.Logger.Info("control plane: "+action, "org", t.OrgID, "by", by, "status", t.Status, "version", t.Version)
+	s.Logger.Info("control plane: "+action, "org", t.OrgID, "by", subject(r), "status", t.Status, "version", t.Version)
 }
 
 func isNull(doc json.RawMessage) bool {

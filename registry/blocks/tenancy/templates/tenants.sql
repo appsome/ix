@@ -46,6 +46,16 @@ UPDATE tenants SET
 WHERE org_id = sqlc.arg('org_id') AND status NOT IN ('purging', 'purged')
 RETURNING *;
 
+-- The status as it stays until the end of the transaction: who changes it waits. NO
+-- KEY, so that a row which refers to the tenant, such as a job, can be inserted.
+-- name: LockTenantStatus :one
+SELECT status FROM tenants WHERE org_id = $1 FOR NO KEY UPDATE;
+
+-- The steps of a purge, which SetTenantStatus does not take: to purging and to purged.
+-- name: SetTenantPurgeStatus :execrows
+UPDATE tenants SET status = sqlc.arg('status'), updated_at = now()
+WHERE org_id = sqlc.arg('org_id') AND status = ANY(sqlc.arg('was')::text[]);
+
 -- name: ListTenantHostnames :many
 SELECT hostname FROM tenant_hostnames WHERE org_id = $1 ORDER BY hostname;
 

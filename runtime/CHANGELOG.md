@@ -24,12 +24,11 @@ A service that serves many tenants, and shows a request the rows of its orgs.
 - `tenancy/controlplane`: the API that a platform provisions and manages the tenants
   of a service with. `New` returns its handler for a store of tenants (`Tenants`,
   which the `tenancy` block implements): the manifest, the health, the put of a
-  tenant, suspend, resume and cancel, and the stored entitlements. The other calls
-  of its OpenAPI document (`Spec`) answer 501. Every request needs the token of a
-  service with the permission `<product>.tenant.manage`, and gets 30 seconds. A put is
-  refused with `invalid_config`, and every setting that is wrong, when the config
-  does not fit `Manifest.ConfigSchema`; `New` refuses a schema that allows settings
-  it does not name.
+  tenant, suspend, resume and cancel, and the stored entitlements. Every request
+  needs the token of a service with the permission `<product>.tenant.manage`, and
+  gets 30 seconds. A put is refused with `invalid_config`, and every setting that is
+  wrong, when the config does not fit `Manifest.ConfigSchema`; `New` refuses a schema
+  that allows settings it does not name.
 - `tenancy`: `PutInput` and `PutResult`, the document of a tenant and what a put did
   with it.
 - `tenancy`: only an active tenant changes data. `NewScoper` takes a `StatusOf`, and
@@ -41,6 +40,14 @@ A service that serves many tenants, and shows a request the rows of its orgs.
   `ErrorCode` gives the code of these errors for an answer.
 - `tenancy/controlplane`: a put is refused with `invalid_field` when the entitlements
   are not what `ParseEntitlements` reads.
+- `tenancy/controlplane`: the calls that only the service can answer, each through a
+  provider of `Options.Providers` and 501 without it: `Inventory`, `Usage`,
+  `DataJobs` (export, archive, purge and the job), `EventLog` (the replay of
+  `GET /events`) and `Transfers`. A provider refuses a request with a `*Refusal`. The
+  store of the tenants (`Tenants`) gets `SubtreeIDs` and `Purge`;
+  `tenancy.ErrNotCancelled` is its answer for a tenant that was not cancelled first.
+- `events`: `Replay` and `Published`, what a replay of published events asks for and
+  gets, and `ValidType`.
 
 ## v0.9.0
 

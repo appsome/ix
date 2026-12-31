@@ -29,6 +29,7 @@ WHERE seq = ANY(sqlc.arg('seqs')::bigint[]);
 SELECT * FROM outbox_events
 WHERE published_seq > sqlc.arg('after')::bigint
   AND (cardinality(sqlc.arg('org_ids')::text[]) = 0 OR org_id = ANY(sqlc.arg('org_ids')::text[]))
+  AND (cardinality(sqlc.arg('types')::text[]) = 0 OR type = ANY(sqlc.arg('types')::text[]))
 ORDER BY published_seq
 LIMIT sqlc.arg('row_limit');
 

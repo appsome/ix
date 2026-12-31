@@ -27,6 +27,8 @@ files:
   - { src: controlplane.go.tmpl, dest: internal/tenants/controlplane.go }
   # Yours: what the service tells the platform about itself.
   - { src: manifest.go.tmpl, dest: internal/tenants/manifest.go, once: true }
+  # Yours: the calls of the control plane that only the service can answer.
+  - { src: providers.go.tmpl, dest: internal/tenants/providers.go, once: true }
   - { src: tenancy.graphqls, dest: internal/api/schema/tenancy.graphqls, raw: true }
 
 patches:

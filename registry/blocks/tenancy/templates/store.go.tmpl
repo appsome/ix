@@ -315,6 +315,82 @@ func (s *Store) SetStatus(ctx context.Context, orgID string, status tenancy.Stat
 	return tenant(row, hosts), nil
 }
 
+// Purge runs start for a tenant that is cancelled, and for one that is being purged or
+// is purged already: start asks for the job that deletes its data. With another
+// status Purge returns tenancy.ErrNotCancelled, and without a tenant
+// tenancy.ErrNotFound. When start returns nil the tenant is being purged from then
+// on, and it is purged when start also returns true. An error of start is returned as
+// it is, and changes nothing.
+//
+// The row of the tenant is locked while start runs, so that nothing resumes a tenant
+// whose purge is being asked for: start must not write to that row, and should only
+// queue the work. Purge holds a connection of the pool meanwhile, so start needs a
+// second one. The worker that deletes the data calls Purged when it is done.
+func (s *Store) Purge(ctx context.Context, orgID string, start func(context.Context) (done bool, err error)) error {
+	id, err := uuid.Parse(orgID)
+	if err != nil {
+		return tenancy.ErrNotFound
+	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("tenants: purge of %s: %w", orgID, err)
+	}
+	defer func() { _ = tx.Rollback() }()
+	q := s.q.WithTx(tx)
+	status, err := q.LockTenantStatus(ctx, id)
+	if errors.Is(err, sql.ErrNoRows) {
+		return tenancy.ErrNotFound
+	}
+	if err != nil {
+		return fmt.Errorf("tenants: purge of %s: %w", orgID, err)
+	}
+	was := tenancy.Status(status)
+	if was != tenancy.StatusCancelled && !was.Gone() {
+		return tenancy.ErrNotCancelled
+	}
+	done, err := start(ctx)
+	if err != nil {
+		return err
+	}
+	next := tenancy.StatusPurging
+	if done || was == tenancy.StatusPurged {
+		next = tenancy.StatusPurged
+	}
+	if next != was {
+		if _, err := q.SetTenantPurgeStatus(ctx, db.SetTenantPurgeStatusParams{OrgID: id, Status: string(next), Was: []string{status}}); err != nil {
+			return fmt.Errorf("tenants: purge of %s: %w", orgID, err)
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("tenants: purge of %s: %w", orgID, err)
+	}
+	return nil
+}
+
+// Purged marks a tenant that is being purged as purged: its data is deleted. The row
+// of the tenant stays. It is tenancy.ErrNotFound when there is no such tenant, and an
+// error when the tenant is not being purged; a tenant that is purged already stays so.
+func (s *Store) Purged(ctx context.Context, orgID string) error {
+	id, err := uuid.Parse(orgID)
+	if err != nil {
+		return tenancy.ErrNotFound
+	}
+	n, err := s.q.SetTenantPurgeStatus(ctx, db.SetTenantPurgeStatusParams{
+		OrgID: id, Status: string(tenancy.StatusPurged), Was: []string{string(tenancy.StatusPurging), string(tenancy.StatusPurged)},
+	})
+	if err != nil {
+		return fmt.Errorf("tenants: purged %s: %w", orgID, err)
+	}
+	if n == 0 {
+		status, err := s.Status(ctx, orgID)
+		if err != nil {
+			return err
+		}
+		return fmt.Errorf("tenants: %s is %s, and not being purged", orgID, status)
+	}
+	return nil
+}
+
 // SubtreeIDs returns the org, when it is a tenant here, and every tenant below it, in
 // no order. A tenant is below the parent it was put with, and so below what that
 // parent is below: one whose parent has not arrived is not yet below the orgs further

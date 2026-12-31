@@ -16,7 +16,7 @@ requires:
 
 runtime:
   module: github.com/appsome/ix/runtime
-  version: v0.9.0
+  version: v0.10.0
   packages: [events, natsx]
 
 vars:

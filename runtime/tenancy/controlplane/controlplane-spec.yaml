@@ -508,6 +508,12 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/Error'
+        '413':
+          description: The body is too large
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
         '501':
           $ref: '#/components/responses/NotImplemented'
         '503':
@@ -736,8 +742,9 @@ paths:
           $ref: '#/components/responses/Forbidden'
         '404':
           description: |
-            There is no such resource in the org of the URN (also when that org is a
-            tenant that is being purged or is purged), or the action is not `transfer`
+            `resource_not_found`: there is no such resource in the org of the URN (also
+            when that org is no tenant, or a tenant that is being purged or is purged).
+            `not_found`: the action is not `transfer`.
           content:
             application/json:
               schema:
@@ -749,6 +756,12 @@ paths:
             purged or purged. `entitlement_exceeded`: the resource would take the target
             beyond a limit. A service may refuse for reasons of its own, each with an
             error of its own.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '413':
+          description: The body is too large
           content:
             application/json:
               schema:
