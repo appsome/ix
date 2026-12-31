@@ -235,13 +235,14 @@ func TestValidate_GenerateAndBuild(t *testing.T) {
 
 	// 5. the vendored code does what the READMEs of its blocks say.
 	for path, src := range map[string]string{
-		"internal/authz/tree_test.go":      authzTreeTest,
-		"internal/auth/optional_test.go":   optionalAuthTest,
-		"cmd/admin-cli/role_test.go":       adminRoleTest,
-		"internal/pubsub/broker_test.go":   pubsubTest,
-		"internal/jobs/backend_test.go":    jobsTest,
-		"internal/jobsadmin/api_test.go":   jobsAdminTest,
-		"internal/api/server/jobs_test.go": jobsClosedTest,
+		"internal/authz/tree_test.go":       authzTreeTest,
+		"internal/auth/optional_test.go":    optionalAuthTest,
+		"internal/api/server/login_test.go": loginTest,
+		"cmd/admin-cli/role_test.go":        adminRoleTest,
+		"internal/pubsub/broker_test.go":    pubsubTest,
+		"internal/jobs/backend_test.go":     jobsTest,
+		"internal/jobsadmin/api_test.go":    jobsAdminTest,
+		"internal/api/server/jobs_test.go":  jobsClosedTest,
 	} {
 		if err := os.WriteFile(filepath.Join(p.root, path), []byte(src), 0o644); err != nil {
 			t.Fatal(err)
@@ -536,6 +537,168 @@ func TestJobsAreClosed(t *testing.T) {
 			t.Errorf("%s: %d, want %d", path, w.Code, want)
 		}
 	}
+}
+`
+
+// The login is mounted, and the session decides what /query does. The whole way of a
+// person needs a database: IX_TEST_DSN.
+const loginTest = `package server
+
+import (
+	"database/sql"
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"net/http/cookiejar"
+	"net/http/httptest"
+	"os"
+	"strings"
+	"testing"
+
+	_ "github.com/lib/pq"
+
+	"github.com/appsome/ix/runtime/oidc/oidctest"
+	"github.com/appsome/ix/runtime/session"
+)
+
+func openDB(t *testing.T, dsn string) *sql.DB {
+	db, err := sql.Open("postgres", dsn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { db.Close() })
+	return db
+}
+
+func setLogin(t *testing.T, app string) *oidctest.Provider {
+	p := oidctest.New(t)
+	t.Setenv("OIDC_ISSUER", p.URL)
+	t.Setenv("OIDC_CLIENT_ID", oidctest.ClientID)
+	t.Setenv("OIDC_CLIENT_SECRET", oidctest.ClientSecret)
+	t.Setenv("OIDC_REDIRECT_URL", app+"/auth/callback")
+	t.Setenv("SESSION_INSECURE", "true")
+	t.Setenv("SESSION_ENC_KEY", strings.Repeat("A", 43)+"=")
+	return p
+}
+
+func TestLoginIsWired(t *testing.T) {
+	status := func(db *sql.DB, method, path string) (int, string) {
+		r, w := httptest.NewRequest(method, path, nil), httptest.NewRecorder()
+		r.AddCookie(&http.Cookie{Name: "session", Value: "x"})
+		New(db).handler.ServeHTTP(w, r)
+		return w.Code, w.Header().Get("Location")
+	}
+	if code, _ := status(nil, "GET", "/auth/login"); code != 404 {
+		t.Errorf("login without a provider: %d", code)
+	}
+	if code, _ := status(nil, "GET", "/query?query={__typename}"); code != 200 {
+		t.Errorf("query without a provider: %d", code)
+	}
+	p := setLogin(t, "http://app.test")
+	down := openDB(t, "postgres://127.0.0.1:1/none?sslmode=disable")
+	if code, to := status(down, "GET", "/auth/login"); code != 303 || !strings.HasPrefix(to, p.URL+"/authorize?") {
+		t.Errorf("login: %d to %q", code, to)
+	}
+	if code, _ := status(down, "GET", "/query?query={__typename}"); code != 503 {
+		t.Errorf("query while the sessions cannot be read: %d", code)
+	}
+	t.Setenv("SESSION_ENC_KEY", "short")
+	defer func() {
+		if err := recover(); !strings.Contains(fmt.Sprint(err), "openssl rand -base64 32") {
+			t.Errorf("a bad key: %v", err)
+		}
+	}()
+	New(down)
+}
+
+func TestSchemaHasTheSessions(t *testing.T) {
+	schema, err := os.ReadFile("../../datastore/schema.sql")
+	if err != nil || !strings.Contains(string(schema), session.Schema) {
+		t.Errorf("schema.sql differs from session.Schema (%v)", err)
+	}
+}
+
+func TestLoginToLogout(t *testing.T) {
+	dsn := os.Getenv("IX_TEST_DSN")
+	if dsn == "" {
+		t.Skip("IX_TEST_DSN is not set")
+	}
+	db := openDB(t, dsn)
+	if _, err := db.Exec("DROP TABLE IF EXISTS auth_sessions;" + session.Schema); err != nil {
+		t.Fatal(err)
+	}
+	srv := httptest.NewUnstartedServer(nil)
+	app := "http://" + srv.Listener.Addr().String()
+	setLogin(t, app)
+	srv.Config.Handler = New(db).handler
+	srv.Start()
+	defer srv.Close()
+	jar, _ := cookiejar.New(nil)
+	browser := &http.Client{Jar: jar}
+	send := func(method, path, body string, header ...string) (int, map[string]any) {
+		t.Helper()
+		r, _ := http.NewRequest(method, app+path, strings.NewReader(body))
+		r.Header.Set("Content-Type", "application/json")
+		for i := 0; i < len(header); i += 2 {
+			r.Header.Set(header[i], header[i+1])
+		}
+		res, err := browser.Do(r)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer res.Body.Close()
+		var answer map[string]any
+		_ = json.NewDecoder(res.Body).Decode(&answer)
+		return res.StatusCode, answer
+	}
+	check := func(what string, got, want int) {
+		t.Helper()
+		if got != want {
+			t.Errorf("%s: %d, want %d", what, got, want)
+		}
+	}
+
+	code, _ := send("GET", "/auth/session", "")
+	check("session before the login", code, 401)
+	code, _ = send("GET", "/auth/login?return_to=/health", "")
+	check("login", code, 200)
+	code, who := send("GET", "/auth/session", "")
+	check("session", code, 200)
+	data, _ := who["data"].(map[string]any)
+	if who["subject"] != "ada" || data["email"] != "ada@example.com" || data["name"] != "Ada Lovelace" {
+		t.Fatalf("session: %v", who)
+	}
+	csrf, _ := who["csrf_token"].(string)
+
+	const query, mutation = "{\"query\":\"{__typename}\"}", "{\"query\":\"mutation{__typename}\"}"
+	code, _ = send("POST", "/query", mutation)
+	check("mutation with the cookie only", code, 403)
+	code, _ = send("POST", "/query", mutation, session.CSRFHeader, csrf, "Origin", "https://evil.example")
+	check("mutation from another site", code, 403)
+	code, answer := send("POST", "/query", mutation, session.CSRFHeader, csrf, "Origin", app)
+	check("mutation", code, 200)
+	if data, _ := answer["data"].(map[string]any); data["__typename"] != "Mutation" {
+		t.Errorf("mutation: %v", answer)
+	}
+	if _, answer = send("GET", "/query?query=mutation{__typename}", ""); answer["data"] != nil {
+		t.Errorf("mutation with GET: %v", answer)
+	}
+	code, _ = send("POST", "/query", query, "Authorization", "Bearer x")
+	check("bearer token without the header", code, 200)
+	socket := []string{
+		"Connection", "Upgrade", "Upgrade", "websocket", "Sec-WebSocket-Version", "13",
+		"Sec-WebSocket-Key", "dGhlIHNhbXBsZSBub25jZQ==", "Origin",
+	}
+	code, _ = send("GET", "/query", "", append(socket, "https://evil.example")...)
+	check("socket from another site", code, 403)
+
+	code, answer = send("POST", "/auth/logout", "", session.CSRFHeader, csrf, "Origin", app)
+	check("logout", code, 200)
+	if to, _ := answer["redirect"].(string); !strings.Contains(to, "/end?client_id="+oidctest.ClientID) {
+		t.Errorf("logout: %v", answer)
+	}
+	code, _ = send("GET", "/auth/session", "")
+	check("session after the logout", code, 401)
 }
 `
 

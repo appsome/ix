@@ -270,6 +270,7 @@ block's `runtime.version` advances.
 | `entity` (generator) | generator | `ix add entity --name foo` scaffolds a full vertical slice (queries + repository + graphqls + resolver, optionally frontend). |
 | `authz` | runtime-glue | Casbin model + seed + watcher wiring; logic in `runtime/authz`. |
 | `auth-jwt` | runtime-glue | JWT issue/validate + claims; logic in `runtime/auth`. |
+| `oidc-bff` | runtime-glue | Sign-in with an OpenID Connect provider, server-side sessions, CSRF protection; logic in `runtime/oidc` and `runtime/session`. |
 | `pubsub` | runtime-glue | in-proc, Postgres NOTIFY, Redis or NATS broker; logic in `runtime/pubsub`. |
 | `metrics` | runtime-glue | Prometheus endpoint + error registry; logic in `runtime/metric`. |
 | `jobs` | runtime-glue | Background task queue on Redis (Asynq) or NATS JetStream + worker binary; logic in `runtime/jobs`. |

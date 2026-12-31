@@ -1,0 +1,54 @@
+// Package authn signs people in at an OpenID Connect provider and gives the browser a
+// session cookie. The logic is in the imported runtime module; this file is the single
+// place {{.Module}} touches it.
+package authn
+
+import (
+	"database/sql"
+	"fmt"
+	"log"
+	"net/http"
+	"os"
+
+	"github.com/appsome/ix/runtime/oidc"
+	"github.com/appsome/ix/runtime/session"
+)
+
+// Login serves /auth/* (see oidc.Handler for the routes).
+type Login struct {
+	http.Handler
+	// Protect puts the session of a request (session.From) and its principal
+	// (auth.PrincipalFrom) in the context, and refuses requests that another site made
+	// the browser send. A request without a session passes without a principal: wrap
+	// what needs one in session.Require.
+	Protect func(http.Handler) http.Handler
+	// Sessions ends and changes sessions. It is nil without OIDC_ISSUER.
+	Sessions *session.Manager
+}
+
+// MustNew builds the login from the OIDC_* and SESSION_* vars (oidc.ConfigFromEnv).
+// Without OIDC_ISSUER there is no login, and no request has a session. It panics when
+// a setting is missing or wrong, and starts also while the provider is down.
+func MustNew(database *sql.DB) *Login {
+	if os.Getenv("OIDC_ISSUER") == "" {
+		log.Print("authn: OIDC_ISSUER is not set, nobody can sign in")
+		return &Login{
+			Handler: http.NotFoundHandler(),
+			Protect: func(next http.Handler) http.Handler { return next },
+		}
+	}
+	config, err := oidc.ConfigFromEnv()
+	if err != nil {
+		panic(fmt.Sprintf("authn: %v", err))
+	}
+	config.Sessions.Store = session.NewPostgresStore(database)
+	config.Sessions.OnError = func(r *http.Request, err error) {
+		log.Printf("authn: %s %s: %v", r.Method, r.URL.Path, err)
+	}
+	configure(&config, database)
+	h, err := oidc.New(config)
+	if err != nil {
+		panic(fmt.Sprintf("authn: %v", err))
+	}
+	return &Login{Handler: h, Protect: h.Sessions.Protect, Sessions: h.Sessions}
+}

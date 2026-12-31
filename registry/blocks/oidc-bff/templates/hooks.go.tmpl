@@ -1,0 +1,23 @@
+package authn
+
+import (
+	"context"
+	"database/sql"
+
+	"github.com/appsome/ix/runtime/oidc"
+)
+
+// configure is yours: change here what the environment cannot say.
+//
+// As it is, everybody the provider knows may sign in. To let in only the people of your
+// users table, look id.Subject up in OnLogin and return an error when it is not there.
+// Use the subject and not the email, which can change hands.
+//
+// The caller of a request is "user:" and the subject. To give them an org or
+// permissions too, set c.Sessions.Principal. It runs with every request.
+func configure(c *oidc.Config, database *sql.DB) {
+	// What OnLogin returns is the data of the session. The page can read it.
+	c.OnLogin = func(ctx context.Context, id oidc.Identity) (map[string]string, error) {
+		return map[string]string{"email": id.Email, "name": id.Name}, nil
+	}
+}
