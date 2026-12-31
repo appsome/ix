@@ -37,8 +37,8 @@ func New(database *sql.DB) *Store {
 // What writes in a transaction asks this one: its Scope, Get, Status and SubtreeIDs
 // see what the transaction sees and need no second connection. Asking the store of
 // the pool there holds one connection and waits for another, and with as many
-// transactions as connections none of them gets it. Put begins a transaction of its
-// own also then.
+// transactions as connections none of them gets it. Put and Purge begin a transaction
+// of their own also then.
 func (s *Store) WithTx(tx *sql.Tx) *Store { return &Store{db: s.db, q: s.q.WithTx(tx)} }
 
 // Scope answers which orgs a request may see, from its principal and these tenants,
@@ -331,10 +331,12 @@ func (s *Store) SetStatus(ctx context.Context, orgID string, status tenancy.Stat
 // it is, and changes nothing.
 //
 // The row of the tenant is locked while start runs, so that nothing resumes a tenant
-// whose purge is being asked for: start must not write to that row, and should only
-// queue the work. Purge holds a connection of the pool meanwhile, so start needs a
-// second one. The worker that deletes the data calls Purged when it is done.
-func (s *Store) Purge(ctx context.Context, orgID string, start func(context.Context) (done bool, err error)) error {
+// whose purge is being asked for. start gets the transaction that holds the lock and
+// should only queue the work, in that transaction: the job is then stored when the
+// new status is, and not otherwise, and the purge needs one connection. What start
+// does on another connection must not write to the row of the tenant. The worker
+// that deletes the data calls Purged when it is done.
+func (s *Store) Purge(ctx context.Context, orgID string, start func(ctx context.Context, tx *sql.Tx) (done bool, err error)) error {
 	id, err := uuid.Parse(orgID)
 	if err != nil {
 		return tenancy.ErrNotFound
@@ -356,7 +358,7 @@ func (s *Store) Purge(ctx context.Context, orgID string, start func(context.Cont
 	if was != tenancy.StatusCancelled && !was.Gone() {
 		return tenancy.ErrNotCancelled
 	}
-	done, err := start(ctx)
+	done, err := start(ctx, tx)
 	if err != nil {
 		return err
 	}

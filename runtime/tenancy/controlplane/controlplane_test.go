@@ -3,6 +3,7 @@ package controlplane
 import (
 	"bytes"
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -78,14 +79,14 @@ func (f *fakeTenants) Get(_ context.Context, orgID string) (tenancy.Tenant, erro
 func (f *fakeTenants) SubtreeIDs(context.Context, string) ([]string, error) { return f.below, f.err }
 
 // Purge does what the store of the tenancy block does, without a lock.
-func (f *fakeTenants) Purge(ctx context.Context, _ string, start func(context.Context) (bool, error)) error {
+func (f *fakeTenants) Purge(ctx context.Context, _ string, start func(context.Context, *sql.Tx) (bool, error)) error {
 	switch {
 	case f.err != nil:
 		return f.err
 	case f.tenant.Status != tenancy.StatusCancelled && !f.tenant.Status.Gone():
 		return tenancy.ErrNotCancelled
 	}
-	done, err := start(ctx)
+	done, err := start(ctx, nil)
 	if err != nil {
 		return err
 	}

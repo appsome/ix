@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"cmp"
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"io"
@@ -177,9 +178,9 @@ func (s *server) purgeTenant(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var job DataJob
-	err := s.Tenants.Purge(r.Context(), id, func(ctx context.Context) (bool, error) {
+	err := s.Tenants.Purge(r.Context(), id, func(ctx context.Context, tx *sql.Tx) (bool, error) {
 		var err error
-		job, err = s.DataJobs.Purge(ctx, id, subject(r))
+		job, err = s.DataJobs.Purge(ctx, tx, id, subject(r))
 		return job.Status == JobSucceeded, err
 	})
 	switch {

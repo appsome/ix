@@ -46,6 +46,7 @@ A service that serves many tenants, and shows a request the rows of its orgs.
   `GET /events`) and `Transfers`. A provider refuses a request with a `*Refusal`. The
   store of the tenants (`Tenants`) gets `SubtreeIDs` and `Purge`;
   `tenancy.ErrNotCancelled` is its answer for a tenant that was not cancelled first.
+  `DataJobs.Purge` gets the transaction that marks the tenant, to queue its job in.
 - `events`: `Replay` and `Published`, what a replay of published events asks for and
   gets, and `ValidType`.
 

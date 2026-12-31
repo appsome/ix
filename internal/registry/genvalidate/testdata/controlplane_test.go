@@ -440,8 +440,12 @@ func (j *jobs) Job(context.Context, string, string) (controlplane.DataJob, error
 	return j.job, j.err
 }
 
-func (j *jobs) Purge(context.Context, string, string) (controlplane.DataJob, error) {
+func (j *jobs) Purge(ctx context.Context, tx *sql.Tx, org, _ string) (controlplane.DataJob, error) {
 	j.calls++
+	// The job is queued in the transaction of the purge.
+	if _, err := tx.ExecContext(ctx, `INSERT INTO gadgets (org_id, name) VALUES ($1, 'the job of the purge')`, org); err != nil {
+		return controlplane.DataJob{}, err
+	}
 	if j.inPurge != nil {
 		j.inPurge()
 	}
@@ -457,6 +461,13 @@ func TestThePlatformPurgesATenant(t *testing.T) {
 	p.want("PUT", "/tenants/"+b, body("org-b", "", a, b), 200, "", "")
 	purge := "/tenants/" + a + "?mode=purge"
 	status := func(org string) tenancy.Status { t.Helper(); return get(t, s, org).Status }
+	queued := func() (n int) {
+		t.Helper()
+		if err := s.db.QueryRow(`SELECT count(*) FROM gadgets WHERE name = 'the job of the purge'`).Scan(&n); err != nil {
+			t.Fatal(err)
+		}
+		return n
+	}
 
 	// Only a cancelled tenant is purged, and what the service does not offer is 501.
 	p.want("DELETE", purge, "", 409, "error", "tenant_not_cancelled")
@@ -473,8 +484,8 @@ func TestThePlatformPurgesATenant(t *testing.T) {
 		}
 	}
 	work.err = nil
-	if work.calls != 2 {
-		t.Fatalf("the service was asked %d times", work.calls)
+	if work.calls != 2 || queued() != 0 {
+		t.Fatalf("the service was asked %d times, and %d jobs of a refused purge are left", work.calls, queued())
 	}
 
 	// While the service is asked, the status of the tenant waits, and a row that
@@ -483,7 +494,7 @@ func TestThePlatformPurgesATenant(t *testing.T) {
 	work.inPurge = func() {
 		wait, cancel := context.WithTimeout(ctx, 5*time.Second)
 		defer cancel()
-		if _, err := s.db.ExecContext(wait, `INSERT INTO gadgets (org_id, name) VALUES ($1, 'the job of the purge')`, a); err != nil {
+		if _, err := s.db.ExecContext(wait, `INSERT INTO gadgets (org_id, name) VALUES ($1, 'made during the purge')`, a); err != nil {
 			t.Errorf("a row of the tenant during its purge: %v", err)
 		}
 		go func() {
@@ -497,8 +508,8 @@ func TestThePlatformPurgesATenant(t *testing.T) {
 		case <-time.After(300 * time.Millisecond):
 		}
 	}
-	if doc := p.want("DELETE", purge, "", 202, "kind", "purge"); doc["id"] != job || doc["org_id"] != a || status(a) != tenancy.StatusPurging {
-		t.Fatalf("the purge: %v, and the tenant is %s", doc, status(a))
+	if doc := p.want("DELETE", purge, "", 202, "kind", "purge"); doc["id"] != job || doc["org_id"] != a || status(a) != tenancy.StatusPurging || queued() != 1 {
+		t.Fatalf("the purge: %v, the tenant is %s, and %d jobs are queued", doc, status(a), queued())
 	}
 	if got := <-resumed; got != 404 {
 		t.Fatalf("the resume that waited for the purge: %d", got)
@@ -543,7 +554,9 @@ func TestThePlatformPurgesATenant(t *testing.T) {
 		t.Fatalf("Purged of no org: %v", err)
 	}
 
-	// A job that is done when it is asked for: the tenant is purged at once.
+	// A job that is done when it is asked for: the tenant is purged at once. A purge
+	// whose job is queued in its transaction needs one connection.
+	s.db.SetMaxOpenConns(1)
 	p.want("POST", "/tenants/"+b+":cancel", "", 200, "", "")
 	if p.want("DELETE", "/tenants/"+b+"?mode=purge", "", 200, "status", "succeeded"); status(b) != tenancy.StatusPurged {
 		t.Fatalf("after a purge that was done at once the tenant is %s", status(b))

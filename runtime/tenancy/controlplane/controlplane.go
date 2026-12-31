@@ -6,6 +6,7 @@ package controlplane
 
 import (
 	"context"
+	"database/sql"
 	_ "embed"
 	"encoding/json"
 	"errors"
@@ -76,8 +77,10 @@ type Tenants interface {
 	// tenancy.ErrNotCancelled, and without a tenant tenancy.ErrNotFound. When start
 	// returns nil, the tenant is being purged from then on, and is purged when start
 	// also returns true. An error of start is returned as it is, and changes
-	// nothing. The status of the tenant does not change while start runs.
-	Purge(ctx context.Context, orgID string, start func(context.Context) (done bool, err error)) error
+	// nothing. The status of the tenant does not change while start runs. start gets
+	// the transaction that holds the status: what it writes in it is stored when the
+	// new status is, and not otherwise.
+	Purge(ctx context.Context, orgID string, start func(ctx context.Context, tx *sql.Tx) (done bool, err error)) error
 }
 
 // Manifest is what the service offers to the platform.

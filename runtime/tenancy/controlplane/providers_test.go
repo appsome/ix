@@ -2,6 +2,7 @@ package controlplane
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -66,7 +67,7 @@ func (f *service) Archive(_ context.Context, orgID string, req ArchiveRequest) (
 	return f.job, f.err
 }
 
-func (f *service) Purge(_ context.Context, orgID, requestedBy string) (DataJob, error) {
+func (f *service) Purge(_ context.Context, _ *sql.Tx, orgID, requestedBy string) (DataJob, error) {
 	f.calls++
 	f.asked, f.job.RequestedBy = orgID, requestedBy
 	return f.job, f.err

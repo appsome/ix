@@ -195,9 +195,11 @@ func Providers(database *sql.DB, store *Store) controlplane.Providers {
   queues a job of yours and answers with it. The control plane calls it only for a
   cancelled tenant, inside `Store.Purge`: the row of the tenant is locked meanwhile,
   so that nothing resumes it, and the tenant is `purging` when the job was taken.
-  Do not write to the row of the tenant in `Purge`; the call holds one connection to
-  the database while yours uses another. A tenant that is being purged
-  cannot be put, suspended or resumed, and its users cannot change data; they can
+  `Purge` gets the transaction that holds the lock. Queue the job in it and do not
+  commit it: the job is then stored when the tenant is marked and not otherwise, and
+  the purge needs one connection to the database. What you do on another connection
+  is not undone when the purge fails, and must not write to the row of the tenant.
+  A tenant that is being purged cannot be put, suspended or resumed, and its users cannot change data; they can
   still read what is left. When your worker has deleted everything, it calls
   `tenantStore.Purged(ctx, orgID)`: the tenant is `purged`, and its row stays. `Purge`
   is asked again when the platform repeats the call: answer with the job that is

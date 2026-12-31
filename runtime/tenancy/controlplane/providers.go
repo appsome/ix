@@ -2,6 +2,7 @@ package controlplane
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"net/http"
@@ -136,12 +137,16 @@ type DataJobs interface {
 	Archive(ctx context.Context, orgID string, req ArchiveRequest) (DataJob, error)
 	// Purge returns the job that deletes the data of the org: the one that is queued
 	// or running when there is one, the one that succeeded when the data is deleted
-	// already, and a new one otherwise. The tenant is cancelled, and its row is
-	// locked while Purge runs: do not write to that row here. When Purge returns a
-	// job, the tenant is being purged; the worker that deletes the data tells the
-	// store of the tenants when it is done (Store.Purged of the tenancy block).
-	// Nothing but this method deletes the data of a tenant.
-	Purge(ctx context.Context, orgID, requestedBy string) (DataJob, error)
+	// already, and a new one otherwise. The tenant is cancelled, and tx holds its
+	// row locked while Purge runs. Queue the job in tx: the job is then stored when
+	// the tenant is marked as being purged and not otherwise, and the purge needs one
+	// connection to the database. Do not commit tx or roll it back. What Purge does
+	// outside tx is not undone when the purge fails, and must not write to the row
+	// of the tenant: it would wait for tx. When Purge returns a job, the tenant is
+	// being purged; the worker that deletes the data tells the store of the tenants
+	// when it is done (Store.Purged of the tenancy block). Nothing but this method
+	// deletes the data of a tenant.
+	Purge(ctx context.Context, tx *sql.Tx, orgID, requestedBy string) (DataJob, error)
 	// Job returns the job of the org, or ErrJobNotFound.
 	Job(ctx context.Context, orgID, jobID string) (DataJob, error)
 }
