@@ -31,7 +31,7 @@ session of the caller in front of `/query`. The last two need `graphql-server` 0
 | `OIDC_SCOPES` | `openid profile email offline_access` | |
 | `OIDC_POST_LOGIN_REDIRECT` | `/` | Where to go after the login |
 | `OIDC_POST_LOGOUT_REDIRECT` | `/` | Where to go after the logout |
-| `SESSION_IDLE` | `8h` | A session ends after this time without a request |
+| `SESSION_IDLE` | `8h` | A session ends after this time without a request. An open WebSocket does not count |
 | `SESSION_ABSOLUTE` | `720h` | A session ends after this time in any case |
 | `SESSION_ALLOWED_ORIGINS` | that of `OIDC_REDIRECT_URL` | The pages that may change something, separated by commas |
 | `SESSION_INSECURE` | `false` | `true` for development over plain HTTP |
@@ -48,9 +48,10 @@ The browser and the container have to reach the provider at the same address.
 With the `helm` block, put `OIDC_CLIENT_SECRET` and `SESSION_ENC_KEY` in the Secret of
 `dbSecret`, and the others under `env`.
 
-To replace the key, set `SESSION_ENC_KEY=<new>,<old>`. The first one encrypts, all of
-them decrypt. Take the old key away after `SESSION_IDLE` and another 15 minutes: by then
-every session has used the new key or has ended.
+The first key of `SESSION_ENC_KEY` encrypts, all of them decrypt. To replace the key,
+deploy twice: first `<old>,<new>`, so that every replica can read the new key, then
+`<new>,<old>`. Take the old key away after `SESSION_IDLE` and another 15 minutes: by
+then every session has used the new key or has ended.
 
 For development, Dex works as a provider. Give it PostgreSQL as its storage: with the
 memory or SQLite storage, version 2.46 hangs when a refresh token is used.
@@ -59,13 +60,15 @@ memory or SQLite storage, version 2.46 hangs when a refresh token is used.
 
 | Request | |
 |---|---|
-| `GET /auth/login?return_to=/orders` | Open it as a page. It ends at `return_to`, or at `/login?error=…` with `state` (it took too long, or another login was started), `provider` or `denied`. `login_hint=<email>` and `prompt=create`, `login` or `select_account` go on to the provider |
+| `GET /auth/login?return_to=/orders` | Open it as a page. It ends at `return_to`, or at `/login?error=…` with `state` (it took too long, or ended in another browser), `provider` or `denied`. `login_hint=<email>` and `prompt=create`, `login` or `select_account` go on to the provider |
 | `GET /auth/session` | `{"subject":…, "data":{…}, "csrf_token":…, "expires_at":…}`, or 401 |
 | `POST /auth/logout` | `{"redirect":…}`: open that page to sign out of the provider too |
 | `POST /auth/logout-all` | The same, and all other browsers of the person are signed out |
 
 Every `POST`, also to `/query`, needs the header `X-CSRF-Token` with the `csrf_token` of
-the session. Without it, or from another origin, the answer is 403 `csrf`. A WebSocket
+the session. Without it, or from another origin, the answer is 403 `csrf`. A login in
+another tab gives a new session and a new token: after a 403 `csrf`, get `/auth/session`
+again and repeat the request once. A WebSocket
 cannot send the header, so there the origin decides. Mutations do not work with `GET`.
 The GraphQL playground works for queries of a signed-in person when you set the header
 in its "Headers" tab.
