@@ -262,6 +262,59 @@ func TestATenantThatIsNotActiveChangesNothing(t *testing.T) {
 	}
 }
 
+// A write in a transaction asks the tenants in that transaction. Asked through the
+// pool, it would hold one connection and wait for a second: here there is no second.
+func TestAWriteInATransactionNeedsOneConnection(t *testing.T) {
+	s := open(t)
+	tree(t, s)
+	s.db.SetMaxOpenConns(1)
+	inTx := func(who context.Context, write func(*sql.Tx, *gadget.Repository) error) error {
+		t.Helper()
+		who, cancel := context.WithTimeout(who, 5*time.Second)
+		defer cancel()
+		tx, err := s.db.BeginTx(who, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = tx.Rollback() }()
+		if err := write(tx, gadget.NewRepository(db.New(tx), s.WithTx(tx).Scope())); err != nil {
+			return err
+		}
+		return tx.Commit()
+	}
+	for name, who := range map[string]context.Context{"the owner": as(d, auth.OrgScopeSelf), "from above": as(a, auth.OrgScopeSubtree)} {
+		var id int64
+		err := inTx(who, func(_ *sql.Tx, gadgets *gadget.Repository) error {
+			row, err := gadgets.CreateGadget(who, d, "in a transaction")
+			if err != nil {
+				return err
+			}
+			id = row.ID
+			if _, err := gadgets.UpdateGadget(who, id, "changed"); err != nil {
+				return err
+			}
+			return gadgets.DeleteGadget(who, id)
+		})
+		if err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+		// The transaction has the status that it would write next to.
+		err = inTx(who, func(tx *sql.Tx, gadgets *gadget.Repository) error {
+			if _, err := s.WithTx(tx).SetStatus(who, d, tenancy.StatusSuspended); err != nil {
+				return err
+			}
+			_, err := gadgets.CreateGadget(who, d, "of a suspended tenant")
+			return err
+		})
+		if !errors.Is(err, tenancy.ErrTenantSuspended) {
+			t.Errorf("%s, suspended in the transaction: %v", name, err)
+		}
+		if got, err := s.Status(ctx, d); err != nil || got != tenancy.StatusActive {
+			t.Errorf("%s: after the rollback the tenant is %s (%v)", name, got, err)
+		}
+	}
+}
+
 func TestThePlatformSendsAConfigThatDoesNotFit(t *testing.T) {
 	s := open(t)
 	// A service that has no settings takes no settings.

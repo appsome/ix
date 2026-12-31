@@ -126,10 +126,7 @@ func (s *server) putTenant(w http.ResponseWriter, r *http.Request) {
 		var owner struct {
 			OrgID *string `json:"org_id"`
 		}
-		if err := json.Unmarshal(in.Entitlements, &owner); err != nil {
-			writeInvalid(w, jsonField("entitlements", err), jsonReason(err))
-			return
-		}
+		_ = json.Unmarshal(in.Entitlements, &owner) // cannot fail: ParseEntitlements read it
 		if owner.OrgID != nil {
 			if org, err := tenancy.CanonicalOrgID(*owner.OrgID); err != nil || org != id {
 				writeInvalid(w, "entitlements.org_id", "must be the org of the tenant")

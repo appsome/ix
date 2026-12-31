@@ -83,10 +83,17 @@ func TestParseEntitlements(t *testing.T) {
 		"features": {"exports": true, "sso": false},
 		"limits": {"seats": {"value": 10, "enforcement": "hard", "scope": "subtree", "pool_org_id": "` + other + `"}}
 	}`))
-	want := Limit{Value: 10, Enforcement: EnforcementHard, Scope: ScopeSubtree, PoolOrgID: other}
+	seats := doc.Limits["seats"]
 	if err != nil || doc.OrgID != root || doc.Version != 7 || doc.Status != "active" ||
-		!doc.Features["exports"] || doc.Features["sso"] || doc.Limits["seats"] != want {
+		!doc.Features["exports"] || doc.Features["sso"] || seats.Value == nil || *seats.Value != 10 ||
+		seats.Enforcement != EnforcementHard || seats.Scope != ScopeSubtree || seats.PoolOrgID != other {
 		t.Fatalf("%+v (%v)", doc, err)
+	}
+	// No value and null are read, and are not a value of 0.
+	for _, none := range []string{`{"limits": {"seats": {"enforcement": "hard"}}}`, `{"limits": {"seats": {"value": null}}}`} {
+		if doc, err := ParseEntitlements([]byte(none)); err != nil || doc.Limits["seats"].Value != nil {
+			t.Errorf("%s: %+v (%v)", none, doc, err)
+		}
 	}
 	for _, bad := range []string{`[]`, `5`, `{`, `{"features": ["exports"]}`, `{"features": {"exports": "yes"}}`,
 		`{"limits": {"seats": 10}}`, `{"limits": {"seats": {"value": "10"}}}`, `{"limits": {"seats": {"value": 1.5}}}`} {
@@ -160,30 +167,35 @@ func TestCheckLimit(t *testing.T) {
 		exceeded     bool
 		counted      []string // nil when nothing is counted
 		logged       string
+		limit        int64 // of the error
 	}{
-		"below a hard limit":          {limit(10, hard), root, 8, 1, false, []string{root}, ""},
-		"up to a hard limit":          {limit(10, hard), root, 8, 2, false, []string{root}, ""},
-		"beyond a hard limit":         {limit(10, hard), root, 8, 3, true, []string{root}, ""},
-		"at a hard limit":             {limit(10, hard), root, 10, 1, true, []string{root}, ""},
-		"a limit of nothing":          {limit(0, hard), root, 0, 1, true, []string{root}, ""},
-		"more than a number holds":    {limit(10, hard), root, 1, math.MaxInt64, true, []string{root}, ""},
-		"an upper-case org":           {limit(10, hard), strings.ToUpper(root), 10, 1, true, []string{root}, ""},
-		"nothing to add":              {limit(10, hard), root, 99, 0, false, nil, ""},
-		"something to take away":      {limit(10, hard), root, 99, -1, false, nil, ""},
-		"a soft limit":                {limit(10, `, "enforcement": "soft", "scope": "org"`), root, 99, 1, false, nil, ""},
-		"no enforcement":              {limit(10, `, "scope": "org"`), root, 99, 1, false, nil, ""},
-		"another limit":               {`{"limits": {"sites": {"value": 1, "enforcement": "hard"}}}`, root, 99, 1, false, nil, ""},
-		"no entitlements":             {`{}`, root, 99, 1, false, nil, ""},
-		"an org that is no tenant":    {limit(10, hard), child, 99, 1, false, nil, ""},
-		"entitlements of another era": {`{"limits": "none"}`, root, 99, 1, false, nil, "cannot be read"},
-		"a negative limit":            {limit(-1, hard), root, 0, 1, false, nil, "negative value"},
-		"shared with the orgs below":  {limit(10, `, "enforcement": "hard", "scope": "subtree"`), root, 10, 1, true, []string{root, child}, ""},
+		"below a hard limit":          {limit(10, hard), root, 8, 1, false, []string{root}, "", 0},
+		"up to a hard limit":          {limit(10, hard), root, 8, 2, false, []string{root}, "", 0},
+		"beyond a hard limit":         {limit(10, hard), root, 8, 3, true, []string{root}, "", 10},
+		"at a hard limit":             {limit(10, hard), root, 10, 1, true, []string{root}, "", 10},
+		"a limit of nothing":          {limit(0, hard), root, 0, 1, true, []string{root}, "", 0},
+		"more than a number holds":    {limit(10, hard), root, 1, math.MaxInt64, true, []string{root}, "", 10},
+		"an upper-case org":           {limit(10, hard), strings.ToUpper(root), 10, 1, true, []string{root}, "", 10},
+		"nothing to add":              {limit(10, hard), root, 99, 0, false, nil, "", 0},
+		"something to take away":      {limit(10, hard), root, 99, -1, false, nil, "", 0},
+		"a soft limit":                {limit(10, `, "enforcement": "soft", "scope": "org"`), root, 99, 1, false, nil, "", 0},
+		"no enforcement":              {limit(10, `, "scope": "org"`), root, 99, 1, false, nil, "", 0},
+		"another limit":               {`{"limits": {"sites": {"value": 1, "enforcement": "hard"}}}`, root, 99, 1, false, nil, "", 0},
+		"no entitlements":             {`{}`, root, 99, 1, false, nil, "", 0},
+		"an org that is no tenant":    {limit(10, hard), child, 99, 1, false, nil, "", 0},
+		"entitlements of another era": {`{"limits": "none"}`, root, 99, 1, false, nil, "cannot be read", 0},
+		"a negative limit":            {limit(-1, hard), root, 0, 1, false, nil, "negative value", 0},
+		// A limit that has no value is not a limit of 0.
+		"a hard limit without a value": {`{"limits": {"seats": {"enforcement": "hard", "scope": "org"}}}`, root, 0, 1, false, nil, "without a value", 0},
+		"a hard limit of null":         {`{"limits": {"seats": {"value": null, "enforcement": "hard", "scope": "org"}}}`, root, 0, 1, false, nil, "without a value", 0},
+		"a soft limit without a value": {`{"limits": {"seats": {"enforcement": "soft"}}}`, root, 99, 1, false, nil, "", 0},
+		"shared with the orgs below":   {limit(10, `, "enforcement": "hard", "scope": "subtree"`), root, 10, 1, true, []string{root, child}, "", 10},
 		"shared in the pool of another org": {limit(10, `, "enforcement": "hard", "scope": "subtree", "pool_org_id": "`+strings.ToUpper(other)+`"`),
-			root, 10, 1, true, []string{other, root}, ""},
-		"a pool that is no org":   {limit(10, `, "enforcement": "hard", "scope": "subtree", "pool_org_id": "acme"`), root, 99, 1, false, nil, "pool_org_id"},
-		"a pool of the scope org": {limit(10, `, "enforcement": "hard", "scope": "org", "pool_org_id": "`+other+`"`), root, 10, 1, true, []string{root}, ""},
-		"a scope of a later day":  {limit(10, `, "enforcement": "hard", "scope": "region"`), root, 10, 1, true, []string{root}, "unknown scope"},
-		"no scope":                {limit(10, `, "enforcement": "hard"`), root, 10, 1, true, []string{root}, "unknown scope"},
+			root, 10, 1, true, []string{other, root}, "", 10},
+		"a pool that is no org":   {limit(10, `, "enforcement": "hard", "scope": "subtree", "pool_org_id": "acme"`), root, 99, 1, false, nil, "pool_org_id", 0},
+		"a pool of the scope org": {limit(10, `, "enforcement": "hard", "scope": "org", "pool_org_id": "`+other+`"`), root, 10, 1, true, []string{root}, "", 10},
+		"a scope of a later day":  {limit(10, `, "enforcement": "hard", "scope": "region"`), root, 10, 1, true, []string{root}, "unknown scope", 10},
+		"no scope":                {limit(10, `, "enforcement": "hard"`), root, 10, 1, true, []string{root}, "unknown scope", 10},
 	} {
 		var counted []string
 		var log bytes.Buffer
@@ -192,7 +204,7 @@ func TestCheckLimit(t *testing.T) {
 		if errors.As(err, &exceeded) != tc.exceeded || err != nil && !tc.exceeded {
 			t.Errorf("%s: %v", name, err)
 		}
-		if tc.exceeded && (exceeded == nil || *exceeded != LimitExceededError{Key: "seats", Limit: exceeded.Limit, Current: tc.used, Requested: tc.delta}) {
+		if tc.exceeded && (exceeded == nil || *exceeded != LimitExceededError{Key: "seats", Limit: tc.limit, Current: tc.used, Requested: tc.delta}) {
 			t.Errorf("%s: the error is %+v", name, exceeded)
 		}
 		if !slices.Equal(counted, tc.counted) {

@@ -310,10 +310,11 @@ if err := enforcer.CheckLimit(ctx, org, "invoices", 1); err != nil { … } // be
   the tenants below that one. The check reads the document of the org that the write
   goes to: for a limit that a whole tree shares, the platform puts it in the
   document of each tenant, with the `pool_org_id` of the top.
-- A mistake of the platform does not stop a tenant: no entitlements, no such limit, a
-  negative value, a `pool_org_id` that is no UUID, a document that cannot be read.
-  These are logged and not enforced. An error of the database is returned: make
-  nothing then.
+- A mistake of the platform does not stop a tenant. No entitlements and no such limit
+  mean that nothing is limited. A hard limit without a value (or with `null`), a
+  negative value, a `pool_org_id` that is no UUID and a document that cannot be read
+  are logged and not enforced: a limit without a value is not a limit of 0. An error
+  of the database is returned: make nothing then.
 - The text of a `LimitExceededError` has the limit and what is used, of the whole
   pool when the limit is shared.
 - The check and the write after it are two steps: requests that arrive together can
@@ -348,8 +349,21 @@ row, err := invoices.GetInvoice(ctx, id) // sql.ErrNoRows for a row of another o
 ```
 
 A row of a tenant that is not active is not made, changed or deleted:
-`tenancy.ErrTenantSuspended`. A change or a delete reads the row first to learn its
-org, so it is two queries.
+`tenancy.ErrTenantSuspended`. A change or a delete is three queries: the row, to
+learn its org, the status of its tenant, and the change.
+
+In a transaction, give the repository the scope of the store in that transaction:
+
+```go
+tx, err := database.BeginTx(ctx, nil)
+invoices := invoice.NewRepository(db.New(tx), tenantStore.WithTx(tx).Scope())
+```
+
+`tenantStore.Scope()` would ask for the status on a second connection while the
+transaction holds the first. With as many such transactions as the pool has
+connections, each waits for one that never comes. The same holds for an `Enforcer`
+that checks in a transaction: give it `tenantStore.WithTx(tx).Get` and
+`tenantStore.WithTx(tx).SubtreeIDs`, and a `Count` that reads in the transaction.
 
 `--tenant` is for a new entity: `ix add` never writes over a file, so for an entity
 that exists it stops with an error and names the files. Delete them and run it again,
