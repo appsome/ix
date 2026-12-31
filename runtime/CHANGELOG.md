@@ -5,6 +5,25 @@ differently after an upgrade. Nothing here stops a project from compiling: a
 breaking change bumps the major version. Blocks and the `ix` command have their own
 versions.
 
+## v0.9.0
+
+Domain events that other services can rely on: recorded in the transaction of the
+change, published in order, and handled once.
+
+### Added
+
+- `events`: the CloudEvents envelope of an event (`Event`, `NewEvent`, `Envelope`), its
+  NATS subject (`NATSSubject`) and the URNs of resources (`URN`, `ParseURN`). The
+  actor and the traceparent come from the context (`WithActor`, `WithTraceparent`) or
+  from the principal of the request.
+- `events`: `EnsureStream` and `CheckStream` for the stream of a product.
+- `events`: `NewRelay` publishes the rows of an outbox table in order. The table and
+  the lock are those of the `outbox` block, which implements `Source`.
+- `events`: `Consume` hands the events of a durable consumer to a handler, with
+  retries, a limit of deliveries, and an optional `Inbox` so that a handler sees an
+  event once. `NewConsumer` and `Run` are its two halves, for a caller that wants
+  the error of the setup before it starts.
+
 ## v0.8.0
 
 Sign-in with an OpenID Connect provider. The browser gets a cookie, and no token.
