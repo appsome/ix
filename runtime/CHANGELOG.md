@@ -5,6 +5,21 @@ differently after an upgrade. Nothing here stops a project from compiling: a
 breaking change bumps the major version. Blocks and the `ix` command have their own
 versions.
 
+## v0.10.0
+
+A service that serves many tenants, and shows a request the rows of its orgs.
+
+### Added
+
+- `tenancy`: the tenant as a platform describes it (`Tenant`, `Status`), the rules of
+  its fields (`ValidatePath`, `ValidateIdentity`, `NormalizeHost`, `CanonicalOrgID`,
+  `OrgLabel`) and the errors of a store (`ErrNotFound`, `ErrImmutable`, `ErrGone`,
+  `ErrConflict`, `ErrInvalid`). The tables and the store are those of the `tenancy`
+  block.
+- `tenancy`: `Scoper` answers which orgs a request may see, from its principal:
+  `OrgIDs` for a read, `TargetOrg` for a write, `ErrOutOfScope` otherwise. `Memo`
+  makes a request ask once.
+
 ## v0.9.0
 
 Domain events that other services can rely on: recorded in the transaction of the
