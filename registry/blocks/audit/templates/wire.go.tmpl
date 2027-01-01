@@ -27,17 +27,22 @@ const monthsAhead = 2
 //
 //	AUDIT_RETENTION_MONTHS  how many months before this one are kept; default 0, which keeps all
 //
-// When the partitions cannot be made, for one because the user of the database may
-// not make a table, that is logged and the entries go to the default partition.
+// When the partitions of the months cannot be made, for one because the user of the
+// database may not make a table, that is logged and the entries go to the default
+// partition. Without the default partition every entry could be refused: Start makes
+// it first, and fails when it cannot.
 func Start(ctx context.Context, database *sql.DB) (*Store, error) {
 	value := util.GetEnv("AUDIT_RETENTION_MONTHS", "0")
 	keep, err := strconv.Atoi(value)
 	if err != nil || keep < 0 {
 		return nil, fmt.Errorf("AUDIT_RETENTION_MONTHS is %q: set how many months to keep, or 0 to keep all", value)
 	}
+	if err := ensureDefault(ctx, database); err != nil {
+		return nil, fmt.Errorf("the table audit_events has no default partition, and it cannot be made (%w): add `CREATE TABLE audit_events_default PARTITION OF audit_events DEFAULT;` to a migration", err)
+	}
 	go func() {
 		for {
-			maintain(ctx, database, time.Now(), keep)
+			maintain(ctx, database, keep)
 			select {
 			case <-ctx.Done():
 				return
@@ -48,7 +53,16 @@ func Start(ctx context.Context, database *sql.DB) (*Store, error) {
 	return New(database), nil
 }
 
-func maintain(ctx context.Context, database *sql.DB, now time.Time, keep int) {
+func maintain(ctx context.Context, database *sql.DB, keep int) {
+	// The clock of the database, the same for every replica: one whose clock is ahead
+	// would drop months that are to be kept.
+	var now time.Time
+	if err := database.QueryRowContext(ctx, `SELECT now()`).Scan(&now); err != nil {
+		if ctx.Err() == nil {
+			log.Printf("auditlog: the time of the database: %v", err)
+		}
+		return
+	}
 	if err := EnsurePartitions(ctx, database, now, monthsAhead); err != nil && ctx.Err() == nil {
 		log.Printf("%v (entries go to the default partition meanwhile)", err)
 	}

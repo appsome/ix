@@ -43,8 +43,12 @@ func (s *Store) Record(ctx context.Context, tx *sql.Tx, e audit.Entry) error {
 
 // RecordStandalone writes e on its own. It is for what has no transaction to be part
 // of: an attempt that was refused, a read that is worth a line. For a change use
-// Record, or the entry can say what did not happen.
+// Record, or the entry can say what did not happen. What it records happened
+// already: the entry is written also when ctx is cancelled, as when the client goes
+// away, within ten seconds.
 func (s *Store) RecordStandalone(ctx context.Context, e audit.Entry) error {
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+	defer cancel()
 	return record(ctx, s.q, e)
 }
 
@@ -130,8 +134,7 @@ func (c Cursor) IsZero() bool { return c.At.IsZero() && c.ID == "" }
 // page, which is zero when there is none. A page stays right while entries are
 // added.
 func (s *Store) List(ctx context.Context, f Filter) (entries []audit.Entry, next Cursor, err error) {
-	arg := db.ListAuditEventsParams{
-		AllOrgs:    f.AllOrgs,
+	arg := db.ListAuditEventsOfOrgsParams{
 		OrgIds:     make([]uuid.UUID, 0, len(f.OrgIDs)),
 		Actor:      f.Actor,
 		Action:     f.Action,
@@ -165,7 +168,15 @@ func (s *Store) List(ctx context.Context, f Filter) (entries []audit.Entry, next
 	}
 	arg.MaxRows = int32(limit) + 1 // one more says whether there is a next page
 
-	rows, err := s.q.ListAuditEvents(ctx, arg)
+	var rows []db.AuditEvent
+	if f.AllOrgs {
+		rows, err = s.q.ListAuditEvents(ctx, db.ListAuditEventsParams{
+			Actor: arg.Actor, Action: arg.Action, EntityType: arg.EntityType, EntityID: arg.EntityID,
+			FromAt: arg.FromAt, ToAt: arg.ToAt, BeforeAt: arg.BeforeAt, BeforeID: arg.BeforeID, MaxRows: arg.MaxRows,
+		})
+	} else {
+		rows, err = s.q.ListAuditEventsOfOrgs(ctx, arg)
+	}
 	if err != nil {
 		return nil, Cursor{}, fmt.Errorf("auditlog: list: %w", err)
 	}

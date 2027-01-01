@@ -84,4 +84,4 @@ patches:
 hooks:
   post_add:
     - "go mod tidy"
-    - "echo 'Next: run `ix migrate new audit` and `ix generate`. Record what a mutation changed with Store.Record inside its transaction (see the README of the block). If a patch reported a missing anchor, run `ix upgrade graphql-server`, then `ix add audit` again.'"
+    - "echo 'Next: run `ix migrate new audit` and `ix generate`. The migration has no default partition (Atlas leaves partitions out); the service makes it when it starts, or add CREATE TABLE audit_events_default PARTITION OF audit_events DEFAULT; to the migration if the user of the database may not make tables. Record what a mutation changed with Store.Record inside its transaction (see the README of the block). If a patch reported a missing anchor, run `ix upgrade graphql-server`, then `ix add audit` again.'"

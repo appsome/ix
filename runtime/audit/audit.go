@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"regexp"
+	"strings"
 	"time"
 
 	"github.com/google/uuid"
@@ -29,6 +30,10 @@ const MaxChangesBytes = 64 << 10
 
 // Redacted is what Redact puts in the place of a value.
 const Redacted = "[redacted]"
+
+// maxText is the most bytes of the actor, whom it acts for, the type of the entity and
+// its id. A longer one is cut: a value of an index has a limit.
+const maxText = 256
 
 var (
 	// ErrNoActor refuses an entry that does not say who did it. A job that acts for
@@ -50,7 +55,7 @@ type Entry struct {
 	// Actor is who did it: the effective actor of the principal when empty.
 	Actor string
 	// OnBehalfOf is whom the actor acted for: the subject of the principal when
-	// somebody acts for it, else "".
+	// somebody acts for it and Actor is that somebody, else "".
 	OnBehalfOf string
 	// Action is "<area>.<verb>" in lower case, such as "invoice.void". Required.
 	Action     string
@@ -58,6 +63,8 @@ type Entry struct {
 	EntityID   string
 	// Changes says what changed; see Diff and Redact. Never a secret.
 	Changes map[string]any
+	// Actor, OnBehalfOf, EntityType and EntityID have at most 256 bytes each; Fill cuts
+	// what is longer.
 	Request RequestInfo // that of the context when empty
 	Outcome string      // OutcomeOK when empty
 }
@@ -107,10 +114,15 @@ func (e *Entry) Fill(ctx context.Context) error {
 		}
 		if e.Actor == "" {
 			e.Actor = p.EffectiveActor()
-			if e.OnBehalfOf == "" && e.Actor != p.Subject {
-				e.OnBehalfOf = p.Subject
-			}
 		}
+		// Also when the entry names the actor itself, as the auditor of authz does.
+		if e.OnBehalfOf == "" && e.Actor == p.EffectiveActor() && e.Actor != p.Subject {
+			e.OnBehalfOf = p.Subject
+		}
+	}
+	// What the database refuses would lose the entry, and with Record the change.
+	for _, text := range []*string{&e.Actor, &e.OnBehalfOf, &e.EntityType, &e.EntityID} {
+		*text = cut(*text, maxText)
 	}
 	if e.Actor == "" {
 		return ErrNoActor
@@ -128,12 +140,22 @@ func (e *Entry) Fill(ctx context.Context) error {
 	if e.Request == (RequestInfo{}) {
 		e.Request = RequestFrom(ctx)
 	}
+	e.Request.UserAgent = cut(e.Request.UserAgent, maxUserAgent)
+	e.Request.RequestID = cut(e.Request.RequestID, maxRequestID)
+	e.Request.TraceID = cut(e.Request.TraceID, maxRequestID)
 	if e.Changes == nil {
 		e.Changes = map[string]any{}
 	}
 	raw, err := json.Marshal(e.Changes)
 	if err != nil {
 		return fmt.Errorf("%w: the changes are no JSON: %v", ErrInvalid, err)
+	}
+	if bytes.Contains(raw, []byte(`\u0000`)) {
+		// A string of jsonb cannot hold a NUL.
+		if plain, err := fromJSON(raw); err == nil {
+			e.Changes = scrub(plain, nil).(map[string]any)
+			raw, _ = json.Marshal(e.Changes)
+		}
 	}
 	if len(raw) > MaxChangesBytes {
 		return fmt.Errorf("%w: the changes are %d bytes of JSON, more than %d", ErrInvalid, len(raw), MaxChangesBytes)
@@ -142,32 +164,50 @@ func (e *Entry) Fill(ctx context.Context) error {
 }
 
 // Redact returns a copy of changes in which the value of each of keys is Redacted,
-// at any depth. Use it for whatever must not be read in an audit log: a password, a
-// token, a key.
+// at any depth, also inside structs, typed maps and slices. Use it for whatever must
+// not be read in an audit log: a password, a token, a key. The copy holds what JSON
+// makes of changes: maps, slices, strings, json.Number, bools and nil.
 func Redact(changes map[string]any, keys ...string) map[string]any {
 	secret := make(map[string]bool, len(keys))
 	for _, k := range keys {
 		secret[k] = true
 	}
-	return redact(changes, secret).(map[string]any)
+	if raw, err := json.Marshal(changes); err == nil {
+		if plain, err := fromJSON(raw); err == nil {
+			return scrub(plain, secret).(map[string]any)
+		}
+	}
+	return scrub(changes, secret).(map[string]any) // no JSON: Fill refuses it
 }
 
-func redact(v any, secret map[string]bool) any {
+// fromJSON decodes an object, with its numbers as they are written.
+func fromJSON(raw []byte) (map[string]any, error) {
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.UseNumber()
+	var out map[string]any
+	return out, dec.Decode(&out)
+}
+
+// scrub returns a copy of v, a value as JSON decodes it, with Redacted for the values
+// of the keys in secret, and with U+FFFD for each NUL, which jsonb refuses.
+func scrub(v any, secret map[string]bool) any {
 	switch v := v.(type) {
+	case string:
+		return strings.ReplaceAll(v, "\x00", "\uFFFD")
 	case map[string]any:
 		out := make(map[string]any, len(v))
 		for k, item := range v {
 			if secret[k] {
-				out[k] = Redacted
+				out[scrub(k, nil).(string)] = Redacted
 			} else {
-				out[k] = redact(item, secret)
+				out[scrub(k, nil).(string)] = scrub(item, secret)
 			}
 		}
 		return out
 	case []any:
 		out := make([]any, len(v))
 		for i, item := range v {
-			out[i] = redact(item, secret)
+			out[i] = scrub(item, secret)
 		}
 		return out
 	}

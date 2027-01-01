@@ -42,6 +42,17 @@ func TestFillTakesWhatIsMissingFromTheRequest(t *testing.T) {
 		t.Fatalf("%+v, %v", e, err)
 	}
 
+	// Also when the entry names the actor of the principal itself.
+	e = Entry{Action: "invoice.void", Actor: "user:support-1"}
+	if err := e.Fill(support); err != nil || e.OnBehalfOf != "user:42" {
+		t.Fatalf("%+v, %v", e, err)
+	}
+	// The user who acts for nobody acted for nobody.
+	e = Entry{Action: "invoice.void", Actor: "user:42"}
+	if err := e.Fill(support); err != nil || e.OnBehalfOf != "" {
+		t.Fatalf("%+v, %v", e, err)
+	}
+
 	// For whom it was done can be said by the entry.
 	e = Entry{Action: "invoice.void", OnBehalfOf: "user:7"}
 	if err := e.Fill(support); err != nil || e.Actor != "user:support-1" || e.OnBehalfOf != "user:7" {
@@ -100,6 +111,35 @@ func TestFillRefusesAnEntryThatSaysTooLittleOrTooMuch(t *testing.T) {
 	}
 }
 
+// What the database refuses is cleaned: a NUL, bytes that are no UTF-8, a text too
+// long for an index.
+func TestFillCleansTheText(t *testing.T) {
+	e := Entry{
+		Actor: strings.Repeat("a", 3000), OnBehalfOf: "user:\x00", Action: "invoice.void", EntityType: "in\xffvoice", EntityID: "7\x00",
+		Changes: map[string]any{"k\x00": "v\x00", "list": []any{"\x00"}, "escaped": `\u0000`, "n": 12345678901234567},
+		Request: RequestInfo{UserAgent: strings.Repeat("u", 300), RequestID: "r\x00", TraceID: strings.Repeat("t", 100)},
+	}
+	if err := e.Fill(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if e.Actor != strings.Repeat("a", 256) || e.OnBehalfOf != "user:\uFFFD" || e.EntityType != "in\uFFFDvoice" || e.EntityID != "7\uFFFD" {
+		t.Fatalf("%+v", e)
+	}
+	if len(e.Request.UserAgent) != maxUserAgent || e.Request.RequestID != "r\uFFFD" || len(e.Request.TraceID) != maxRequestID {
+		t.Fatalf("%+v", e.Request)
+	}
+	raw, _ := json.Marshal(e.Changes)
+	if want := "{\"escaped\":\"\\\\u0000\",\"k\uFFFD\":\"v\uFFFD\",\"list\":[\"\uFFFD\"],\"n\":12345678901234567}"; string(raw) != want {
+		t.Fatalf("changes %s, want %s", raw, want)
+	}
+	// Changes without a NUL stay as they were given.
+	changes := map[string]any{"n": 1}
+	e = Entry{Actor: "svc:x", Action: "invoice.void", Changes: changes}
+	if err := e.Fill(context.Background()); err != nil || !reflect.DeepEqual(e.Changes, changes) {
+		t.Fatalf("%+v, %v", e.Changes, err)
+	}
+}
+
 func TestRedact(t *testing.T) {
 	in := map[string]any{
 		"name":     "a",
@@ -112,7 +152,7 @@ func TestRedact(t *testing.T) {
 	want := map[string]any{
 		"name":     "a",
 		"password": Redacted,
-		"nested":   map[string]any{"token": Redacted, "keep": 1},
+		"nested":   map[string]any{"token": Redacted, "keep": json.Number("1")},
 		"list":     []any{map[string]any{"token": Redacted}, "x"},
 		"diff":     map[string]any{"from": "old", "to": "new"},
 	}
@@ -121,6 +161,28 @@ func TestRedact(t *testing.T) {
 	}
 	if in["password"] != "hunter2" || in["nested"].(map[string]any)["token"] != "t" {
 		t.Fatalf("Redact changed what it was given: %v", in)
+	}
+	// Also inside values of other types.
+	type creds struct {
+		Token string `json:"token"`
+		User  string `json:"user"`
+	}
+	got = Redact(map[string]any{
+		"headers": map[string]string{"token": "s1", "accept": "json"},
+		"items":   []map[string]any{{"password": "s2"}},
+		"creds":   creds{Token: "s3", User: "ada"},
+		"ptr":     &creds{Token: "s4"},
+	}, "password", "token")
+	raw, _ := json.Marshal(got)
+	if want := `{"creds":{"token":"[redacted]","user":"ada"},"headers":{"accept":"json","token":"[redacted]"},"items":[{"password":"[redacted]"}],"ptr":{"token":"[redacted]","user":""}}`; string(raw) != want {
+		t.Fatalf("got %s", raw)
+	}
+	// What is no JSON is redacted as far as it can be walked; Fill refuses it.
+	if got := Redact(map[string]any{"token": "s", "f": func() {}}, "token"); got["token"] != Redacted {
+		t.Fatalf("got %v", got)
+	}
+	if got := Redact(nil, "token"); got == nil || len(got) != 0 {
+		t.Fatalf("got %v", got)
 	}
 	// The whole of a changed secret goes, both sides of it.
 	if got := Redact(Diff(map[string]any{"password": "a"}, map[string]any{"password": "b"}), "password"); got["password"] != Redacted {
@@ -173,6 +235,9 @@ func TestCaptureRequestTakesTheAddressOfThePeer(t *testing.T) {
 		"only proxies in the header":                {proxies, "10.1.2.3:80", []string{"10.9.9.9, 192.168.1.5"}, "10.9.9.9"},
 		"nonsense before the proxies":               {proxies, "10.1.2.3:80", []string{"nonsense, 192.168.1.5"}, "192.168.1.5"},
 		"an address before nonsense":                {proxies, "10.1.2.3:80", []string{"1.2.3.4, nonsense, 192.168.1.5"}, "192.168.1.5"},
+		"an address with its port":                  {proxies, "10.1.2.3:80", []string{"203.0.113.7:51234, 192.168.1.5"}, "203.0.113.7"},
+		"an IPv6 address with its port":             {proxies, "10.1.2.3:80", []string{"[2001:db8::7]:443"}, "2001:db8::7"},
+		"a proxy with its port":                     {proxies, "10.1.2.3:80", []string{"203.0.113.7, 192.168.1.5:80"}, "203.0.113.7"},
 		"a proxy written with the bits of a host":   {[]netip.Prefix{netip.MustParsePrefix("10.1.2.3/8")}, "10.9.9.9:80", []string{"203.0.113.7"}, "203.0.113.7"},
 		"IPv6":                         {proxies, "[fd00::1]:80", []string{"2001:db8::7"}, "2001:db8::7"},
 		"an IPv6 peer":                 {nil, "[2001:db8::7]:4711", nil, "2001:db8::7"},
@@ -215,21 +280,18 @@ func TestCaptureRequestTakesTheRest(t *testing.T) {
 	}
 
 	// Bytes that are no text would fail the statement that records the entry.
-	r.Header.Set("User-Agent", "curl\xff/8")
-	if got := capture(RequestOptions{}, r); got.UserAgent != "curl\uFFFD/8" {
+	r.Header.Set("User-Agent", "curl\xff/8\x00")
+	if got := capture(RequestOptions{}, r); got.UserAgent != "curl\uFFFD/8\uFFFD" {
 		t.Fatalf("user agent %q", got.UserAgent)
 	}
 
-	// The id of the request: what the option says, else that of chi, else the header.
+	// The id of the request: that of chi, else the header.
 	r.Header.Set("X-Request-Id", strings.Repeat("h", 100))
 	if got := capture(RequestOptions{}, r); got.RequestID != strings.Repeat("h", maxRequestID) {
 		t.Fatalf("request id %q", got.RequestID)
 	}
 	withChi := r.WithContext(context.WithValue(r.Context(), chimw.RequestIDKey, "chi-1"))
 	if got := capture(RequestOptions{}, withChi); got.RequestID != "chi-1" {
-		t.Fatalf("request id %q", got.RequestID)
-	}
-	if got := capture(RequestOptions{RequestID: func(*http.Request) string { return "mine" }}, withChi); got.RequestID != "mine" {
 		t.Fatalf("request id %q", got.RequestID)
 	}
 	if got := RequestFrom(context.Background()); got != (RequestInfo{}) {

@@ -11,6 +11,7 @@ import (
 	"reflect"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -167,6 +168,87 @@ func TestRecordStandalone(t *testing.T) {
 	if n := count(t, s, "audit_events"); n != 1 {
 		t.Fatalf("%d entries after three that were refused", n)
 	}
+
+	// What the database would refuse is cleaned, and the entry is kept.
+	odd := audit.Entry{
+		Actor: "user:" + strings.Repeat("x", 3000), Action: "invoice.void", EntityType: "invoice", EntityID: "7\x00' OR 1=1",
+		Changes: map[string]any{"note\x00": "a\x00b", "bytes": "\xff"},
+	}
+	if err := s.RecordStandalone(ctx, odd); err != nil {
+		t.Fatal(err)
+	}
+	got = all(t, s, Filter{AllOrgs: true, Action: "invoice.void"})
+	if len(got) != 1 || len(got[0].Actor) != 256 || got[0].EntityID != "7\uFFFD' OR 1=1" || got[0].Changes["note\uFFFD"] != "a\uFFFDb" || got[0].Changes["bytes"] != "\uFFFD" {
+		t.Fatalf("%+v", got)
+	}
+	// Also in the transaction of a change, which goes on.
+	tx, err := s.db.Begin()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Record(ctx, tx, odd); err != nil {
+		t.Fatal(err)
+	}
+	if err := tx.Commit(); err != nil || count(t, s, "audit_events") != 3 {
+		t.Fatalf("commit: %v, %d entries", err, count(t, s, "audit_events"))
+	}
+
+	// What happened is recorded also when the client has gone away.
+	gone, cancel := context.WithCancel(user(orgA))
+	cancel()
+	if err := s.RecordStandalone(gone, audit.Entry{Action: "invoice.read", Outcome: audit.OutcomeDenied}); err != nil {
+		t.Fatal(err)
+	}
+	if got := all(t, s, Filter{OrgIDs: []string{orgA}}); len(got) != 1 || got[0].Actor != "user:ada" || got[0].Request.RequestID != "req-1" {
+		t.Fatalf("%+v", got)
+	}
+}
+
+// The migration that `ix migrate new audit` writes has the table and not its default
+// partition: Atlas leaves partitions out. The service makes it.
+func TestAfterTheMigration(t *testing.T) {
+	s := open(t)
+	asMigrated := func() {
+		t.Helper()
+		if _, err := s.db.Exec(`DROP TABLE audit_events_default`); err != nil {
+			t.Fatal(err)
+		}
+		if err := s.RecordStandalone(ctx, audit.Entry{Actor: "svc:x", Action: "invoice.pay"}); err == nil {
+			t.Fatal("an entry without a partition to go to")
+		}
+	}
+	asMigrated()
+	if err := EnsurePartitions(ctx, s.db, time.Date(2030, 1, 15, 0, 0, 0, 0, time.UTC), 0); err != nil {
+		t.Fatal(err)
+	}
+	if got := partitions(t, s); !reflect.DeepEqual(got, []string{"audit_events_default", "audit_events_y2030m01"}) {
+		t.Fatalf("partitions %v", got)
+	}
+
+	asMigrated()
+	if _, err := Start(ctx, s.db); err != nil {
+		t.Fatal(err)
+	}
+	// At once: the first request may come before the partitions of the months are made.
+	tx, err := s.db.Begin()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Record(ctx, tx, audit.Entry{At: time.Date(2040, 1, 1, 0, 0, 0, 0, time.UTC), Actor: "svc:x", Action: "invoice.pay"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := tx.Commit(); err != nil || count(t, s, "audit_events_default") != 1 {
+		t.Fatalf("commit: %v, %d entries in the default partition", err, count(t, s, "audit_events_default"))
+	}
+	// A service that cannot make it does not start.
+	if _, err := s.db.Exec(`DROP TABLE audit_events_default`); err != nil {
+		t.Fatal(err)
+	}
+	stopped, cancel := context.WithCancel(ctx)
+	cancel()
+	if _, err := Start(stopped, s.db); err == nil || !strings.Contains(err.Error(), "PARTITION OF audit_events DEFAULT") {
+		t.Fatalf("Start without the default partition: %v", err)
+	}
 }
 
 func TestList(t *testing.T) {
@@ -203,6 +285,11 @@ func TestList(t *testing.T) {
 		"before a day":         {Filter{AllOrgs: true, To: day(3)}, []int{2, 1}},
 		"between":              {Filter{AllOrgs: true, From: day(2), To: day(4)}, []int{3, 2}},
 		"nothing fits":         {Filter{OrgIDs: []string{orgB}, Actor: "user:bob"}, nil},
+		"an actor in two orgs": {Filter{OrgIDs: []string{orgA, orgB}, Actor: "user:ada"}, []int{4, 3, 1}},
+		"an action in an org":  {Filter{OrgIDs: []string{orgA}, Action: "invoice.pay"}, []int{3, 2}},
+		"a type in two orgs":   {Filter{OrgIDs: []string{orgA, orgB}, EntityType: "invoice"}, []int{3, 2, 1}},
+		"an id in two orgs":    {Filter{OrgIDs: []string{orgA, orgB}, EntityID: "2"}, []int{3}},
+		"between, in two orgs": {Filter{OrgIDs: []string{orgA, orgB}, From: day(2), To: day(4)}, []int{3, 2}},
 	} {
 		var days []int
 		for _, e := range all(t, s, tc.filter) {
@@ -266,6 +353,39 @@ func TestListInPages(t *testing.T) {
 	}
 	if page, next, err := s.List(ctx, Filter{OrgIDs: []string{orgA}, Limit: 5, Before: f.Before}); err != nil || len(page) != 5 || !next.IsZero() {
 		t.Fatalf("the last page, as long as its limit: %d entries, next %+v (%v)", len(page), next, err)
+	}
+
+	// Pages of two orgs, and of every org: each has the newest entries of all, in one order.
+	for i := range 30 {
+		if err := s.RecordStandalone(ctx, audit.Entry{At: at, OrgID: orgB, Actor: "user:ada", Action: "invoice.pay", EntityID: fmt.Sprint(i)}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, f := range []Filter{{OrgIDs: []string{orgA, orgB}, Limit: 70}, {AllOrgs: true, Limit: 70}} {
+		var sizes []int
+		var prev audit.Entry
+		orgs := map[string]int{}
+		for {
+			page, next, err := s.List(ctx, f)
+			if err != nil {
+				t.Fatal(err)
+			}
+			sizes = append(sizes, len(page))
+			for _, e := range page {
+				if prev.ID != "" && !(e.At.Before(prev.At) || e.At.Equal(prev.At) && e.ID < prev.ID) {
+					t.Fatalf("%+v: the entry %s %s comes after %s %s", f, e.At, e.ID, prev.At, prev.ID)
+				}
+				prev = e
+				orgs[e.OrgID]++
+			}
+			if next.IsZero() {
+				break
+			}
+			f.Before = next
+		}
+		if !reflect.DeepEqual(sizes, []int{70, 70, 70, 30}) || orgs[orgA] != 210 || orgs[orgB] != 30 {
+			t.Fatalf("%+v: pages of %v with %v entries of each org", f, sizes, orgs)
+		}
 	}
 }
 
@@ -387,6 +507,76 @@ func TestPartitions(t *testing.T) {
 	}
 }
 
+// Partitions are made and dropped while entries are written and read, by two replicas
+// at once, month after month: nothing fails, and nothing waits for ever.
+func TestPartitionsWhileTheTableIsUsed(t *testing.T) {
+	s := open(t)
+	s.db.SetMaxOpenConns(16)
+	start := time.Date(2030, 1, 15, 9, 0, 0, 0, time.UTC)
+	if err := EnsurePartitions(ctx, s.db, start, 2); err != nil {
+		t.Fatal(err)
+	}
+	var failed, done atomic.Int64
+	stop := make(chan struct{})
+	var wg sync.WaitGroup
+	use := func(do func() error) {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for {
+				select {
+				case <-stop:
+					return
+				default:
+				}
+				if err := do(); err != nil {
+					failed.Add(1)
+					t.Log(err)
+				}
+				done.Add(1)
+			}
+		}()
+	}
+	for range 3 {
+		// This month, which has its partition, and one to come, whose entries move.
+		use(func() error {
+			return s.RecordStandalone(ctx, audit.Entry{At: start, OrgID: orgA, Actor: "svc:x", Action: "invoice.pay"})
+		})
+		use(func() error {
+			return s.RecordStandalone(ctx, audit.Entry{At: start.AddDate(0, 6, 0), OrgID: orgA, Actor: "svc:x", Action: "invoice.pay"})
+		})
+		use(func() error { _, _, err := s.List(ctx, Filter{OrgIDs: []string{orgA}}); return err })
+	}
+	for m := 1; m <= 12; m++ {
+		now := start.AddDate(0, m, 0)
+		var replicas sync.WaitGroup
+		for range 2 {
+			replicas.Add(1)
+			go func() {
+				defer replicas.Done()
+				if err := EnsurePartitions(ctx, s.db, now, 2); err != nil {
+					failed.Add(1)
+					t.Log(err)
+				}
+				if _, err := DropOldPartitions(ctx, s.db, now, 1); err != nil {
+					failed.Add(1)
+					t.Log(err)
+				}
+			}()
+		}
+		replicas.Wait()
+	}
+	close(stop)
+	wg.Wait()
+	if failed.Load() != 0 || done.Load() == 0 {
+		t.Fatalf("%d of %d calls failed", failed.Load(), done.Load())
+	}
+	want := []string{"audit_events_default", "audit_events_y2030m12", "audit_events_y2031m01", "audit_events_y2031m02", "audit_events_y2031m03"}
+	if got := partitions(t, s); !reflect.DeepEqual(got, want) {
+		t.Fatalf("partitions %v, want %v", got, want)
+	}
+}
+
 func TestAChangeOfThePoliciesIsRecorded(t *testing.T) {
 	s := open(t)
 	svc, err := authz.NewInMemoryServiceForTesting(authz.WithAuditor(AuthzAuditor{Store: s}))
@@ -416,6 +606,16 @@ func TestAChangeOfThePoliciesIsRecorded(t *testing.T) {
 	}
 	if got = all(t, s, Filter{OrgIDs: []string{orgA}}); len(got) != 2 || got[0].Actor != "user:ada" || got[0].Request.RequestID != "req-1" {
 		t.Fatalf("after a role was taken: %+v", got)
+	}
+	// A role given by support for a user, in a request whose client went away: the
+	// role is given, so the entry is there, and says for whom.
+	support, cancel := context.WithCancel(auth.WithPrincipal(ctx, &auth.Principal{Subject: "user:42", Actor: "user:support-1", OrgID: orgA}))
+	cancel()
+	if _, err := svc.AddGroupingPolicy(support, authz.GroupingRow{User: "user:8", Role: "editor", Domain: authz.Domain(orgA)}); err != nil {
+		t.Fatal(err)
+	}
+	if got = all(t, s, Filter{OrgIDs: []string{orgA}}); len(got) != 3 || got[0].Actor != "user:support-1" || got[0].OnBehalfOf != "user:42" {
+		t.Fatalf("after a role was given by support: %+v", got)
 	}
 }
 

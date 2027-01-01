@@ -24,16 +24,49 @@ func partitionName(month time.Time) string {
 	return fmt.Sprintf("audit_events_y%04dm%02d", month.Year(), int(month.Month()))
 }
 
-// lockTimeout is how long a change of the partitions waits for a lock. A lock that
-// waits makes every later statement on the table wait behind it, so it gives up
-// soon, and the next run tries again.
-const lockTimeout = `SET LOCAL lock_timeout = '5s'`
+// inLock runs statements in a transaction that holds the table, with all its
+// partitions, for itself. The table is locked first, as every query locks it: the
+// other order waits for a query that waits for it, and one of them fails. A lock
+// that waits makes every later statement on the table wait behind it, so it gives up
+// after five seconds, and the next run tries again. A statement gives up after ten,
+// so that writes do not wait long for it either.
+func inLock(ctx context.Context, database *sql.DB, statements ...string) error {
+	tx, err := database.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	for _, statement := range append([]string{
+		`SET LOCAL lock_timeout = '5s'`,
+		`SET LOCAL statement_timeout = '10s'`,
+		`LOCK TABLE audit_events IN ACCESS EXCLUSIVE MODE`,
+	}, statements...) {
+		if _, err := tx.ExecContext(ctx, statement); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
+}
 
-// EnsurePartitions makes the partition of the month of now and of the months after
-// it, when they are missing. Entries of such a month that are in the default
-// partition move into the new one, in the same transaction. It is safe in every
-// replica at once.
+// ensureDefault makes the default partition when it is missing. Without it every
+// entry of a month that has no partition is refused, and a migration made by Atlas
+// leaves the partitions out.
+func ensureDefault(ctx context.Context, database *sql.DB) error {
+	var exists bool
+	if err := database.QueryRowContext(ctx, `SELECT to_regclass('audit_events_default') IS NOT NULL`).Scan(&exists); err != nil || exists {
+		return err
+	}
+	return inLock(ctx, database, `CREATE TABLE IF NOT EXISTS audit_events_default PARTITION OF audit_events DEFAULT`)
+}
+
+// EnsurePartitions makes the default partition, and the partition of the month of
+// now and of the months after it, when they are missing. Entries of such a month that
+// are in the default partition move into the new one, in the same transaction. It is
+// safe in every replica at once.
 func EnsurePartitions(ctx context.Context, database *sql.DB, now time.Time, months int) error {
+	if err := ensureDefault(ctx, database); err != nil {
+		return fmt.Errorf("auditlog: partition audit_events_default: %w", err)
+	}
 	for i := 0; i <= months; i++ {
 		if err := ensurePartition(ctx, database, monthOf(now).AddDate(0, i, 0)); err != nil {
 			return fmt.Errorf("auditlog: partition %s: %w", partitionName(monthOf(now).AddDate(0, i, 0)), err)
@@ -52,28 +85,16 @@ func ensurePartition(ctx context.Context, database *sql.DB, month time.Time) err
 	const bound = "2006-01-02 15:04:05+00"
 	from, to := month.Format(bound), month.AddDate(0, 1, 0).Format(bound)
 
-	tx, err := database.BeginTx(ctx, nil)
-	if err != nil {
-		return err
-	}
-	defer func() { _ = tx.Rollback() }()
-	for _, statement := range []string{
-		lockTimeout,
-		// Nothing is added to the default partition while its entries of the month move
-		// out: the new partition is refused while one is left. Whoever comes second
-		// finds the partition made.
-		`LOCK TABLE audit_events_default IN ACCESS EXCLUSIVE MODE`,
+	// Nothing is added to the default partition while its entries of the month move
+	// out: the new partition is refused while one is left. Whoever comes second finds
+	// the partition made.
+	return inLock(ctx, database,
 		`CREATE TEMP TABLE audit_events_moving ON COMMIT DROP AS
-		   SELECT * FROM audit_events_default WHERE at >= '` + from + `' AND at < '` + to + `'`,
-		`DELETE FROM audit_events_default WHERE at >= '` + from + `' AND at < '` + to + `'`,
-		`CREATE TABLE IF NOT EXISTS ` + name + ` PARTITION OF audit_events FOR VALUES FROM ('` + from + `') TO ('` + to + `')`,
+		   SELECT * FROM audit_events_default WHERE at >= '`+from+`' AND at < '`+to+`'`,
+		`DELETE FROM audit_events_default WHERE at >= '`+from+`' AND at < '`+to+`'`,
+		`CREATE TABLE IF NOT EXISTS `+name+` PARTITION OF audit_events FOR VALUES FROM ('`+from+`') TO ('`+to+`')`,
 		`INSERT INTO audit_events SELECT * FROM audit_events_moving`,
-	} {
-		if _, err := tx.ExecContext(ctx, statement); err != nil {
-			return err
-		}
-	}
-	return tx.Commit()
+	)
 }
 
 // DropOldPartitions drops the partitions of the months that ended more than
@@ -112,30 +133,10 @@ func DropOldPartitions(ctx context.Context, database *sql.DB, now time.Time, kee
 	}
 	var dropped []string
 	for _, name := range old {
-		if err := dropPartition(ctx, database, name); err != nil {
+		if err := inLock(ctx, database, `DROP TABLE IF EXISTS `+name); err != nil {
 			return dropped, fmt.Errorf("auditlog: drop %s: %w", name, err)
 		}
 		dropped = append(dropped, name)
 	}
 	return dropped, nil
-}
-
-func dropPartition(ctx context.Context, database *sql.DB, name string) error {
-	tx, err := database.BeginTx(ctx, nil)
-	if err != nil {
-		return err
-	}
-	defer func() { _ = tx.Rollback() }()
-	for _, statement := range []string{
-		lockTimeout,
-		// The table first and then its partition, as a query locks them: the other
-		// order can wait for a query that waits for this.
-		`LOCK TABLE audit_events IN ACCESS EXCLUSIVE MODE`,
-		`DROP TABLE IF EXISTS ` + name,
-	} {
-		if _, err := tx.ExecContext(ctx, statement); err != nil {
-			return err
-		}
-	}
-	return tx.Commit()
 }
