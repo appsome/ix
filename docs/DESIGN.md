@@ -77,13 +77,16 @@ ix/
 ├── runtime/                    # SEPARATE Go module: github.com/appsome/ix/runtime
 │   ├── go.mod                  #   imported by generated projects
 │   ├── authz/                  #   Casbin RBAC-with-domains + psql watcher
-│   ├── auth/                   #   JWT issue/validate, claims
-│   ├── middleware/             #   chi auth/authz/audit middleware
+│   ├── auth/                   #   principals, verifiers, signer and key sets; the project's own JWT
+│   ├── middleware/             #   chi middleware: authenticate, permissions, Casbin, the tenant of a request
+│   ├── oidc/                   #   sign-in with an OpenID provider, for the admin with a session
+│   ├── session/                #   server-side sessions in memory or Postgres
 │   ├── natsx/                  #   NATS connection + natstest, a server for tests
 │   ├── events/                 #   domain events: envelope, outbox relay, durable consumers
 │   ├── tenancy/                #   tenants of a platform: rules of a tenant, orgs a request may see, control plane
 │   ├── audit/                  #   audit entries: who changed what, filled from the request
 │   ├── pubsub/                 #   in-proc broker + Postgres NOTIFY, Redis and NATS drivers
+│   ├── jobs/                   #   background jobs on asynq (Redis) or NATS JetStream
 │   ├── metric/                 #   Prometheus helpers + error registry
 │   └── util/                   #   env, sql null helpers, parse, rand, password
 ├── registry/                   # vendorable blocks (shadcn-style registry)
