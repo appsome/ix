@@ -44,12 +44,8 @@ merged, conflicts = diff3(OURS, BASE, THEIRS)
 
 ### Changing how the admin signs in
 
-`frontend.auth` in `ix.yaml` chooses between two sets of files of `admin-svelte`
-(see [frontend.md](frontend.md#auth)). To change the mode, set it and run
-`ix upgrade admin-svelte`. The files that differ between the modes are merged
-like any upgrade: a file you never edited becomes that of the new mode, and one
-you edited gets conflict markers where the modes differ. `ix doctor` warns while
-the session mode still has files of the other one, or lacks the `oidc-bff` block.
+Set `frontend.auth` in `ix.yaml` and run `ix upgrade admin-svelte`;
+[frontend.md](frontend.md#auth) says how the files of the two modes are merged.
 
 ### Why `.ix/baseline/`
 

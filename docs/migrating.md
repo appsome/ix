@@ -50,9 +50,17 @@ passwords that nobody else calls needs nothing.
    of the [`authz` block](../registry/blocks/authz/README.md) has the table, and
    `admin-cli role assign --user user:42` does it. Do this before you change the
    middleware, or the people lose their access.
+
+   The tenant changes too: behind `Authenticate` it is the org of the token (its
+   `PartyID`) and nothing else. `RequireAuthzPrincipal` answers 403 to a token
+   without a `PartyID`, also to the token of an ADMIN who acted in `*`, and 404
+   to an ADMIN's `X-Tenant` for another tenant. Give those users a `PartyID`, or keep their routes on
+   `AuthMiddleware`.
 4. To accept the tokens of another issuer as well, chain the verifiers:
    `auth.Chain(jwks, auth.LegacyVerifier(tokens))`. See
-   [Tokens between services](#tokens-between-services).
+   [Tokens between services](#tokens-between-services). Both give subjects like
+   `user:42`, and Casbin does not see who signed the token: chain only an issuer
+   whose `user:42` is your user 42, or that user gets the roles of yours.
 5. Where a permission of the token should decide, and not a role in Casbin, gate
    the route with `middleware.RequirePerm`, or a resolver with
    `middleware.CheckPerm`:
@@ -249,11 +257,10 @@ side for as long as you like.
 provider, and whose browser should hold no token.
 
 **What to do.** Add the `oidc-bff` block, set `frontend.auth: session` in
-`ix.yaml`, and run `ix upgrade admin-svelte`. A file of the admin that you edited
-gets conflict markers where the two modes differ; `ix doctor` warns while the
-project is half way. The flow of a request and the set-up for development are in
-[frontend.md](frontend.md#auth), the settings of the provider in the README of the
-[`oidc-bff` block](../registry/blocks/oidc-bff/README.md).
+`ix.yaml`, and run `ix upgrade admin-svelte`. [frontend.md](frontend.md#auth) says
+how the files of the two modes are merged, how a request goes and how to develop
+with it; the README of the [`oidc-bff` block](../registry/blocks/oidc-bff/README.md)
+has the settings of the provider.
 
 **What stays the same.** `bearer` is the default and is not deprecated. The
 generated pages, the Houdini documents and the API routes are the same in both

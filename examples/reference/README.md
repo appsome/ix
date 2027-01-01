@@ -83,6 +83,11 @@ A token lives for a minute: ask for a new one when the answer is 401.
 chosen as the `pubsub` block chooses it: NATS when `NATS_URL` is set, and this
 process alone otherwise.
 
+Both routes pass the Casbin check of `/v2/widgets` (the action `POST` to
+announce, `GET` to listen), and the topic carries the tenant that was checked:
+a listener hears the changes of its own tenant, never those of another one. A
+stream ends when its token expires; the listener comes back with a new token.
+
 ```sh
 curl -N -H "Authorization: Bearer $TOKEN" localhost:8080/v2/events &
 curl -X POST -H "Authorization: Bearer $TOKEN" localhost:8080/v2/widgets/42/touch

@@ -38,8 +38,9 @@ const (
 	orgSouth = "0a000000-0000-4000-8000-000000000003"
 )
 
-// topicWidgets is where a changed widget is announced.
-const topicWidgets = "widgets"
+// widgetTopic is where a changed widget of a tenant is announced: a listener
+// hears the changes of its own tenant only.
+func widgetTopic(tenant string) string { return "widgets:" + tenant }
 
 // app is what the routes need. main fills it from the environment, a test by hand.
 type app struct {
@@ -129,9 +130,10 @@ func newEnforcer(ctx context.Context) (*authz.Service, *authz.Tree, error) {
 	if err != nil {
 		return nil, nil, err
 	}
-	// The admin role reads widgets. The demo user of /token has it in every
-	// tenant, and user:1 in acme, so with the tree in north and south as well.
+	// The admin role reads and changes widgets. The demo user of /token has it in
+	// every tenant, and user:1 in acme, so with the tree in north and south as well.
 	_, _ = enforcer.AddPolicy(ctx, authz.PolicyRow{Subject: "admin", Domain: "*", Resource: "/widgets", Action: "GET"})
+	_, _ = enforcer.AddPolicy(ctx, authz.PolicyRow{Subject: "admin", Domain: "*", Resource: "/widgets", Action: "POST"})
 	_, _ = enforcer.AddGroupingPolicy(ctx, authz.GroupingRow{User: "demo@example.com", Role: "admin", Domain: "*"})
 	_, _ = enforcer.AddGroupingPolicy(ctx, authz.GroupingRow{User: "user:1", Role: "admin", Domain: orgAcme})
 	return enforcer, tree, nil
@@ -196,23 +198,34 @@ func newRouter(a app) http.Handler {
 		inScope := func(_ context.Context, org, target string) (bool, error) {
 			return a.tree.IsAncestorOrSelf(org, target), nil
 		}
-		v2.With(middleware.RequireAuthzPrincipal(a.enforcer, "/widgets", "GET", inScope)).Get("/widgets", func(w http.ResponseWriter, req *http.Request) {
+		canRead := middleware.RequireAuthzPrincipal(a.enforcer, "/widgets", "GET", inScope)
+		v2.With(canRead).Get("/widgets", func(w http.ResponseWriter, req *http.Request) {
 			tenant, _ := middleware.DomainFrom(req.Context())
 			writeJSON(w, map[string]string{"tenant": tenant})
 		})
 
-		// A change is announced on the broker, and every listener of /v2/events
-		// hears of it: of this process, or with NATS of every instance.
-		v2.Post("/widgets/{id}/touch", func(w http.ResponseWriter, req *http.Request) {
+		// A change is announced on the broker under its tenant, and the listeners
+		// of /v2/events in that tenant hear of it: of this process, or with NATS of
+		// every instance. Both routes pass the same check as /v2/widgets.
+		v2.With(middleware.RequireAuthzPrincipal(a.enforcer, "/widgets", "POST", inScope)).Post("/widgets/{id}/touch", func(w http.ResponseWriter, req *http.Request) {
+			tenant, _ := middleware.DomainFrom(req.Context())
 			payload, _ := json.Marshal(map[string]string{"widget": chi.URLParam(req, "id")})
-			if err := a.broker.Publish(req.Context(), topicWidgets, payload); err != nil {
+			if err := a.broker.Publish(req.Context(), widgetTopic(tenant), payload); err != nil {
 				http.Error(w, err.Error(), http.StatusServiceUnavailable)
 				return
 			}
 			w.WriteHeader(http.StatusNoContent)
 		})
-		v2.Get("/events", func(w http.ResponseWriter, req *http.Request) {
-			events, err := a.broker.Subscribe(req.Context(), topicWidgets)
+		v2.With(canRead).Get("/events", func(w http.ResponseWriter, req *http.Request) {
+			tenant, _ := middleware.DomainFrom(req.Context())
+			ctx := req.Context()
+			// The stream ends with the token: the caller comes back with a new one.
+			if exp := auth.MustPrincipal(ctx).ExpiresAt; !exp.IsZero() {
+				var cancel context.CancelFunc
+				ctx, cancel = context.WithDeadline(ctx, exp)
+				defer cancel()
+			}
+			events, err := a.broker.Subscribe(ctx, widgetTopic(tenant))
 			if err != nil {
 				http.Error(w, err.Error(), http.StatusServiceUnavailable)
 				return

@@ -53,6 +53,12 @@ The session mode goes to the sign-in when the API answers 401. As generated, `/q
 lets a request without a session through to the resolvers: the README of the admin
 shows how to wrap it in `session.Require`.
 
+To change the mode of a project, set `frontend.auth` and run
+`ix upgrade admin-svelte`. The files that differ between the modes are merged
+like any upgrade: a file you never edited becomes that of the new mode, and one
+you edited gets conflict markers where the modes differ. `ix doctor` warns while
+the session mode still has files of the other one, or lacks the `oidc-bff` block.
+
 ### A request in the session mode
 
 1. A page loads the session with `GET /auth/session`. A 401 sends the person to
@@ -77,8 +83,3 @@ The dev server of Vite passes `/query`, `/admin` and `/auth/` to the API on
 provider works; the README of the `oidc-bff` block says what Dex needs. In
 production, serve the admin and the API from one origin, or list the origin of
 the admin in `SESSION_ALLOWED_ORIGINS`.
-
-To change the mode of a project, set `frontend.auth` and run
-`ix upgrade admin-svelte`. A file you edited gets conflict markers where it
-differs from the other mode; `ix doctor` warns while the session mode still has
-the old files, or lacks `oidc-bff`.

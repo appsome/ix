@@ -79,8 +79,9 @@ tenants. The rules are in the README of the
    2. Backfill: give every row the org it belongs to. Only you know which one that
       is. A service that had one customer puts that tenant and gives it all rows.
    3. Make the column `NOT NULL`, add an index on `(org_id, id)`, and migrate.
-   4. Add `org_id = ANY(sqlc.arg('org_ids')::uuid[])` to every query that reads or
-      changes a row, and let the repository fill it in from `tenantStore.Scope()`:
+   4. Add `org_id = ANY(sqlc.arg('org_ids')::text[]::uuid[])` to every query that
+      reads or changes a row (the `::text[]` makes the parameter a `[]string`, as
+      `OrgIDs` is), and let the repository fill it in from `tenantStore.Scope()`:
       `OrgIDs` for a read, `TargetOrg` for a write. A generated `--tenant` entity
       shows the shape.
 

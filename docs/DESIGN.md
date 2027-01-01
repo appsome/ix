@@ -416,7 +416,8 @@ did not change. If it did, downstream projects can never `go get -u` to the fix.
 ### A release, worked through
 
 A larger change goes out in steps, and each step is a release of its own. The
-runtime versions `v0.6.0` to `v0.11.0` went out like this:
+runtime versions `v0.6.0` to `v0.11.0` are planned like this; a version is out
+once its tag `runtime/vX.Y.Z` exists:
 
 | Step | Runtime | What it carried |
 |---|---|---|

@@ -125,14 +125,49 @@ func TestRoutes(t *testing.T) {
 			t.Errorf("%s: GET %s is %d %v, want %d and %s %q", tc.name, tc.path, status, doc, tc.status, tc.key, tc.want)
 		}
 	}
+
+	// Announcing and listening pass the same check as /v2/widgets.
+	for _, tc := range []struct {
+		name, method, path, token string
+		status                    int
+	}{
+		{"a user with the role announces", "POST", "/v2/widgets/42/touch", user, 204},
+		{"no role in the own org: no announcing", "POST", "/v2/widgets/42/touch", sibling, 403},
+		{"a service without an org: no announcing", "POST", "/v2/widgets/42/touch", service, 403},
+		{"no role in the own org: no listening", "GET", "/v2/events", sibling, 403},
+		{"a service without an org: no listening", "GET", "/v2/events", service, 403},
+	} {
+		if status, _ := call(t, srv, tc.method, tc.path, tc.token, ""); status != tc.status {
+			t.Errorf("%s: %s %s is %d, want %d", tc.name, tc.method, tc.path, status, tc.status)
+		}
+	}
 }
 
-// What one instance announces, a listener of another instance hears, when both
-// are on the same NATS.
+// listen opens the stream of /v2/events of srv, in the tenant of the token or in
+// the one named.
+func listen(ctx context.Context, t *testing.T, srv *httptest.Server, token, tenant string) *bufio.Reader {
+	t.Helper()
+	req, _ := http.NewRequestWithContext(ctx, "GET", srv.URL+"/v2/events", nil)
+	req.Header.Set("Authorization", "Bearer "+token)
+	if tenant != "" {
+		req.Header.Set("X-Tenant", tenant)
+	}
+	res, err := srv.Client().Do(req)
+	if err != nil || res.StatusCode != 200 {
+		t.Fatalf("listening in %q: %v, %v", tenant, res, err)
+	}
+	t.Cleanup(func() { _ = res.Body.Close() })
+	return bufio.NewReader(res.Body)
+}
+
+// What one instance announces in a tenant, a listener of that tenant on another
+// instance hears, when both are on the same NATS. A listener of another tenant
+// does not.
 func TestEventsReachAnotherInstance(t *testing.T) {
 	nats := natstest.RunServer(t)
 	platform := authtest.NewPlatform(t, "https://platform.test")
-	token := platform.ServiceToken(t, audience, "billing")
+	// user:1 has the admin role in acme, and with the scope subtree in north too.
+	token := platform.Token(t, auth.SignRequest{Subject: "user:1", Audience: audience, OrgID: orgAcme, OrgScope: auth.OrgScopeSubtree})
 	instance := func() *httptest.Server {
 		_, srv := newApp(t, platform, nats.ClientURL())
 		return srv
@@ -141,19 +176,31 @@ func TestEventsReachAnotherInstance(t *testing.T) {
 
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	req, _ := http.NewRequestWithContext(ctx, "GET", other.URL+"/v2/events", nil)
-	req.Header.Set("Authorization", "Bearer "+token)
-	stream, err := other.Client().Do(req)
-	if err != nil || stream.StatusCode != 200 {
-		t.Fatalf("listening: %v, %v", stream, err)
+	acme, north := listen(ctx, t, other, token, ""), listen(ctx, t, other, token, orgNorth)
+	for _, touch := range []struct{ id, tenant string }{{"42", ""}, {"7", orgNorth}} {
+		if status, _ := call(t, one, "POST", "/v2/widgets/"+touch.id+"/touch", token, touch.tenant); status != 204 {
+			t.Fatalf("the announcement of %s: %d", touch.id, status)
+		}
 	}
-	defer func() { _ = stream.Body.Close() }()
+	// Both went in this order over one connection: north hears 7 first, so it
+	// never heard 42.
+	for stream, want := range map[*bufio.Reader]string{acme: `data: {"widget":"42"}`, north: `data: {"widget":"7"}`} {
+		line, err := stream.ReadString('\n')
+		if err != nil || strings.TrimSpace(line) != want {
+			t.Errorf("heard %q (%v), want %s", line, err, want)
+		}
+	}
+}
 
-	if status, _ := call(t, one, "POST", "/v2/widgets/42/touch", token, ""); status != 204 {
-		t.Fatalf("the announcement: %d", status)
-	}
-	line, err := bufio.NewReader(stream.Body).ReadString('\n')
-	if err != nil || strings.TrimSpace(line) != `data: {"widget":"42"}` {
-		t.Fatalf("the other instance heard %q (%v)", line, err)
+// A stream ends when its token does: the caller comes back with a new one.
+func TestAStreamEndsWithItsToken(t *testing.T) {
+	platform := authtest.NewPlatform(t, "https://platform.test")
+	_, srv := newApp(t, platform, "")
+	token := platform.Token(t, auth.SignRequest{Subject: "user:1", Audience: audience, OrgID: orgAcme, Lifetime: 2 * time.Second})
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if _, err := io.ReadAll(listen(ctx, t, srv, token, "")); err != nil {
+		t.Fatalf("the stream outlived its token: %v", err)
 	}
 }

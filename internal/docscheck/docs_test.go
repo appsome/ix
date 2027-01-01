@@ -77,7 +77,7 @@ func TestLinks(t *testing.T) {
 }
 
 // env finds the names in os.Getenv("X"), util.GetEnv("X", ...) and helpers named alike.
-var env = regexp.MustCompile(`(?i)\b[a-z.]*env[a-z]*\("([A-Z][A-Z0-9_]+)"`)
+var env = regexp.MustCompile(`(?i)\b[a-z.]*env[a-z0-9]*\("([A-Z][A-Z0-9_]+)"`)
 
 // A block that has a README names in it every environment variable that its
 // templates read.
