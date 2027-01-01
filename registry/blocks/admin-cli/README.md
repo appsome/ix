@@ -41,5 +41,5 @@ run `ix add admin-cli` again. Otherwise copy the `role` command from a new
 project. The old command treats the two forms as separate roles: to take a role
 away, remove it with `--dom org-1` and with `--dom 'org-1!'`.
 
-It connects with the same `DB_USER`/`DB_PASS`/`DB_HOST`/`DB_NAME` environment
-variables as the API server.
+It connects with the same `DB_USER`/`DB_PASS`/`DB_HOST`/`DB_NAME`/`SSL_MODE`
+environment variables as the API server.

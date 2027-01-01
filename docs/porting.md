@@ -25,7 +25,7 @@ originals:
 | auth/authz middleware | `runtime/middleware` |
 
 The runtime's API differs from a typical hand-rolled version in a few deliberate
-ways (see DESIGN §11 phase 2). The Casbin model is passed via `authz.WithModel`,
+ways (see DESIGN §11). The Casbin model is passed via `authz.WithModel`,
 `authz.Auditor` returns `error`, and domain resolution lives in
 `runtime/middleware`. Keep your own `model.conf` / `seed_policy.csv` and pass
 them in.
@@ -56,6 +56,42 @@ hand-written entities coexist.
 Run `ix add docker compose helm ci-github ci-gitlab` and, for a fresh admin,
 `ix add admin-svelte`. Your bespoke charts and CI can be retired once the
 vendored equivalents are tuned to your setup.
+
+## 5. Make the service tenant-aware
+
+For a service that many customers share. After this step a request sees the rows
+of its own orgs and no others, and a platform can put, suspend and remove the
+tenants. The rules are in the README of the
+[`tenancy` block](../registry/blocks/tenancy/README.md).
+
+1. **Callers with an org.** The orgs a request may see come from its principal.
+   Put the routes behind `middleware.Authenticate` (see
+   [From `Claims` to `Principal`](migrating.md#from-claims-to-principal)) and see
+   that the tokens name an org: the UUID of the tenant. For one of your own tokens
+   that is its `PartyID`.
+2. **The tenants.** `ix add tenancy`, `ix migrate new tenants`, `ix generate`. A
+   platform puts the tenants through the control plane. A service without a
+   platform calls `tenantStore.Put` itself, from a command or a seed.
+3. **New entities** come from `ix add entity --name invoice --tenant`.
+4. **Existing entities**, table by table and by hand:
+   1. Add `org_id uuid REFERENCES tenants (org_id)` without `NOT NULL`, and
+      migrate.
+   2. Backfill: give every row the org it belongs to. Only you know which one that
+      is. A service that had one customer puts that tenant and gives it all rows.
+   3. Make the column `NOT NULL`, add an index on `(org_id, id)`, and migrate.
+   4. Add `org_id = ANY(sqlc.arg('org_ids')::uuid[])` to every query that reads or
+      changes a row, and let the repository fill it in from `tenantStore.Scope()`:
+      `OrgIDs` for a read, `TargetOrg` for a write. A generated `--tenant` entity
+      shows the shape.
+
+   Nothing checks that you found every query, and a query without the filter
+   shows the rows of every tenant. Test each one with two tenants.
+5. **Roles over the tree**, if tenants have tenants below them: `AUTHZ_TREE=true`,
+   with `tenantStore.Parents` as the tree. See
+   [Roles over a tree of tenants](migrating.md#roles-over-a-tree-of-tenants).
+
+What such a service usually adds next: the `outbox` block, for events that other
+services can rely on, and the `audit` block, for who changed what.
 
 ## Domain code stays put
 

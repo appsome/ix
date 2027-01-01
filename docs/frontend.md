@@ -53,6 +53,31 @@ The session mode goes to the sign-in when the API answers 401. As generated, `/q
 lets a request without a session through to the resolvers: the README of the admin
 shows how to wrap it in `session.Require`.
 
+### A request in the session mode
+
+1. A page loads the session with `GET /auth/session`. A 401 sends the person to
+   `/auth/login?return_to=<page>`, which goes to the provider and comes back
+   through `/auth/callback` with the cookie set.
+2. The answer of `/auth/session` has a `csrf_token`, which stays in memory. Every
+   request that can change something (each `POST`, so every GraphQL operation over
+   HTTP) carries it as `X-CSRF-Token`, next to the cookie that the browser sends.
+3. On the API, `login.Protect` puts the session and its `auth.Principal` in the
+   context, and refuses a `POST` without the token or from another origin with 403
+   `csrf`. After a 403 `csrf` the admin loads the session again and repeats the
+   request once: a login in another tab has made a new token.
+4. A WebSocket cannot send the header; there the origin of the page decides.
+
+### Development in the session mode
+
+The dev server of Vite passes `/query`, `/admin` and `/auth/` to the API on
+`:8080` and keeps its own `Host`, so the callback and the cookie belong to
+`http://localhost:5173`. Start the API with
+`OIDC_REDIRECT_URL=http://localhost:5173/auth/callback` and
+`SESSION_INSECURE=true` (the cookie over plain HTTP). Any OpenID Connect
+provider works; the README of the `oidc-bff` block says what Dex needs. In
+production, serve the admin and the API from one origin, or list the origin of
+the admin in `SESSION_ALLOWED_ORIGINS`.
+
 To change the mode of a project, set `frontend.auth` and run
 `ix upgrade admin-svelte`. A file you edited gets conflict markers where it
 differs from the other mode; `ix doctor` warns while the session mode still has
