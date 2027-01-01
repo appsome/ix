@@ -45,7 +45,7 @@ The single most important decision: **what is imported vs. what is vendored.**
 
 | Layer | Distribution | Upgrade path | Why |
 |-------|-------------|--------------|-----|
-| **Runtime libraries** (`ix/runtime/...`: authz, auth/jwt, middleware, pubsub, metric, util) | Versioned Go **module** you `import` | `go get -u github.com/appsome/ix/runtime@latest` | Stable, well-tested logic with a clean API. Idiomatic Go upgrade. No merge pain. |
+| **Runtime libraries** (`ix/runtime/...`: auth, authz, middleware, pubsub, jobs, events, tenancy, audit, oidc, session, natsx, metric, util) | Versioned Go **module** you `import` | `go get -u github.com/appsome/ix/runtime@latest` | Stable, well-tested logic with a clean API. Idiomatic Go upgrade. No merge pain. |
 | **Codegen wiring** (`schema.sql`, `sqlc.yaml`, `atlas.hcl`, `gqlgen.yml`, `scripts/`) | **Vendored** into your repo | `ix upgrade` (3-way merge) | You constantly edit these; they must live in your tree. |
 | **Generated/owned glue** (chi server bootstrap, resolver helpers, entity CRUD) | **Vendored** | `ix upgrade` | You customize per project; ownership matters (shadcn philosophy). |
 | **Infra** (Makefile, Dockerfiles, docker-compose, Helm charts, GitHub/GitLab CI) | **Vendored** | `ix upgrade` | Project-specific values; you tune them. |
@@ -77,13 +77,16 @@ ix/
 ├── runtime/                    # SEPARATE Go module: github.com/appsome/ix/runtime
 │   ├── go.mod                  #   imported by generated projects
 │   ├── authz/                  #   Casbin RBAC-with-domains + psql watcher
-│   ├── auth/                   #   JWT issue/validate, claims
-│   ├── middleware/             #   chi auth/authz/audit middleware
+│   ├── auth/                   #   principals, verifiers, signer and key sets; the project's own JWT
+│   ├── middleware/             #   chi middleware: authenticate, permissions, Casbin, the tenant of a request
+│   ├── oidc/                   #   sign-in with an OpenID provider, for the admin with a session
+│   ├── session/                #   server-side sessions in memory or Postgres
 │   ├── natsx/                  #   NATS connection + natstest, a server for tests
 │   ├── events/                 #   domain events: envelope, outbox relay, durable consumers
 │   ├── tenancy/                #   tenants of a platform: rules of a tenant, orgs a request may see, control plane
 │   ├── audit/                  #   audit entries: who changed what, filled from the request
 │   ├── pubsub/                 #   in-proc broker + Postgres NOTIFY, Redis and NATS drivers
+│   ├── jobs/                   #   background jobs on asynq (Redis) or NATS JetStream
 │   ├── metric/                 #   Prometheus helpers + error registry
 │   └── util/                   #   env, sql null helpers, parse, rand, password
 ├── registry/                   # vendorable blocks (shadcn-style registry)
@@ -294,6 +297,51 @@ Runtime-glue blocks split in two: the reusable logic is a package under
 `runtime/` (imported); the *wiring* (embeds, config, registration in `main.go`)
 is vendored by the block.
 
+### Multi-tenant services
+
+Several blocks together make a service that many customers share, and that a
+platform manages. Each one works without the others; this is how they meet in
+one request:
+
+```
+ token: sub, org, org_scope, perms
+        │
+        ▼
+ middleware.Authenticate ──▶ auth.Principal in the context
+        │
+        ├─ may the caller do this?    RequirePerm (the token), RequireAuthzPrincipal (Casbin)
+        │
+        ├─ on which orgs?             tenancy.Scoper: OrgIDs for a read,
+        │                             TargetOrg for a write; out of scope is "not found"
+        │
+        ├─ may the tenant change?     only an active tenant changes data
+        │                             (suspended, cancelled, purging: ErrTenantSuspended)
+        │
+        ├─ does its plan allow it?    tenancy.Enforcer: RequireFeature, CheckLimit
+        │
+        ▼
+ one transaction:  the rows (org_id = ANY(org_ids))
+                   + an event in the outbox ──▶ relay ──▶ NATS JetStream ──▶ consumers
+                   + an entry in the audit log
+
+ platform ──▶ control plane (/_control/v1, a port of its own, tokens of services only):
+              put, suspend, resume, cancel and purge tenants; entitlements; inventory;
+              usage; replay of events; transfer of a resource
+```
+
+- **Who is calling** is a `Principal`, whatever signed the token: the project's
+  own `TokenService`, an issuer with a key set, or the session of `oidc-bff`.
+- **The scope is not a permission.** The scope says which orgs a request reaches;
+  a permission or a Casbin role says what it may do there. A service checks both.
+- **The platform is the source of truth for tenants.** The service mirrors them
+  (`tenancy` block) and never invents one. What the platform must know about the
+  service, it reads from the manifest of the control plane.
+- **Events and audit entries are written in the transaction of the change**, so
+  neither exists without the change, and the change does not exist without them.
+
+[porting.md](porting.md#5-make-the-service-tenant-aware) has the steps for a
+service that exists.
+
 ---
 
 ## 9. Frontend architecture (`admin-svelte`)
@@ -302,7 +350,7 @@ The admin frontend is SvelteKit + shadcn-svelte.
 
 ```
 web/
-├── src/client.ts                # Houdini client + auth link (Bearer/X-Tenant)
+├── src/client.ts                # Houdini client + the auth of the mode (see below)
 ├── src/lib/ix/                  # thin shared lib (vendored, owned)
 │   ├── DataTable.svelte         #   sortable table primitive
 │   ├── auth.ts                  #   login, token store, tenant switcher state
@@ -320,8 +368,10 @@ web/
   GraphQL schema; `ix generate houdini` then produces the typed client.
   Generated pages are plain Svelte you own; the shared `lib/ix` keeps the
   boilerplate down without putting a runtime abstraction in the request path.
-- Auth flow: JWT in an `Authorization: Bearer` header, optional `X-Tenant` for
-  admins scoping to a Casbin domain.
+- Auth has two modes, chosen by `frontend.auth` in `ix.yaml`: `bearer`, a JWT in
+  an `Authorization: Bearer` header with an optional `X-Tenant` for admins scoping
+  to a Casbin domain, and `session`, the cookie of the `oidc-bff` block, where the
+  browser holds no token. [frontend.md](frontend.md#auth) has both flows.
 
 ---
 
@@ -363,15 +413,50 @@ Skipping step 1 is the common trap: the registry can advance (new blocks) while
 `runtime/` stays on an old tag, which is fine *only* if the runtime tree truly
 did not change. If it did, downstream projects can never `go get -u` to the fix.
 
+### A release, worked through
+
+A larger change goes out in steps, and each step is a release of its own. The
+runtime versions `v0.6.0` to `v0.11.0` are planned like this; a version is out
+once its tag `runtime/vX.Y.Z` exists:
+
+| Step | Runtime | What it carried |
+|---|---|---|
+| A | `v0.6.0` | principals, tokens between services, roles over a tree |
+| B | `v0.7.0` | NATS: a connection, a pubsub broker, jobs on JetStream |
+| C | `v0.8.0` to `v0.11.0` | sessions and sign-in, domain events, tenants and the control plane, the audit log |
+
+For every step, in this order:
+
+1. Merge the pull requests of the step. Each has its section of
+   `runtime/CHANGELOG.md` already, and its blocks pin the version that is about to
+   be tagged.
+2. Check the projects that use ix against the candidate before it has a tag: in a
+   scratch copy of each, `go mod edit -replace` the runtime by an export of the
+   candidate, then build, vet and test, and run `ix upgrade` for the blocks the
+   project has. Compare with the same run without the replace, so that a failure
+   that was there before is not blamed on the candidate. A project that built
+   before and does not build now stops the release.
+3. Compare the exported API with the previous tag
+   (`apidiff`, golang.org/x/exp/cmd/apidiff). A minor version has no incompatible
+   change; one that cannot be avoided is in the changelog under **Changed**, with
+   what a project has to do, and in [migrating.md](migrating.md).
+4. Tag the runtime, then the CLI, as in the checklist above.
+
+Between the merge and the tag, a block on `main` pins a runtime version that
+`go get` cannot find yet. Tag soon after the merge, or keep the pin and the
+runtime change in one pull request that is tagged the same day.
+
 ---
 
 ## 11. Status
 
 The framework is built and verified end-to-end. The runtime module
-(`util`, `metric`, `pubsub`, `auth`, `authz`, `middleware`, `jobs`, `natsx`) builds
-and passes hermetic tests. The CLI does `init`, `add`, `list`, `generate`, `migrate`,
-`diff`, `upgrade`, and `doctor`, with the 3-way merge engine driving in-place
-block upgrades against the committed `.ix/baseline/`. The block catalogue in §8 is
+(`util`, `metric`, `natsx`, `pubsub`, `jobs`, `events`, `auth`, `authz`, `middleware`,
+`oidc`, `session`, `tenancy`, `audit`) builds and passes its tests without a service
+to start: a NATS server runs inside the tests, and the tests that need Postgres are
+skipped without `IX_TEST_DSN`. The CLI does `init`, `add`, `list`, `generate`,
+`migrate`, `diff`, `upgrade`, and `doctor`, with the 3-way merge engine driving
+in-place block upgrades against the committed `.ix/baseline/`. The block catalogue in §8 is
 fully addable, and a runnable [reference example](../examples/reference) ties the
 pipeline together (`schema.sql` → sqlc → a chi server consuming the runtime,
 behind JWT + Casbin-gated routes).

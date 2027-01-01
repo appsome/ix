@@ -13,14 +13,40 @@ upgradeable.
 
 ## How it's distributed (hybrid model)
 
-- **Runtime libraries** (`runtime/`: authz, auth, middleware, pubsub, metric,
-  util) ship as a versioned Go module you `import` and upgrade with
-  `go get -u github.com/appsome/ix/runtime@latest`.
+- **Runtime libraries** (`runtime/`: auth, authz, middleware, pubsub, jobs,
+  events, tenancy, audit, session, oidc, natsx, metric, util) ship as a versioned
+  Go module you `import` and upgrade with
+  `go get -u github.com/appsome/ix/runtime@latest`. What each version added is in
+  the [runtime changelog](runtime/CHANGELOG.md).
 - **Everything else** (codegen configs, server glue, infra, Helm, CI, the
   SvelteKit admin) is **vendored** into your repo by the `ix` CLI and upgraded
   in place via 3-way merge (`ix upgrade`).
 
 See [docs/DESIGN.md](docs/DESIGN.md) for the full design.
+
+## Blocks
+
+`ix list` shows them all, and [DESIGN §8](docs/DESIGN.md#8-block-catalogue) says
+what each one gives you. The ones with logic in the runtime have a README with
+their settings:
+
+| Block | What it is for |
+|---|---|
+| [`authz`](registry/blocks/authz/README.md), [`auth-jwt`](registry/blocks/auth-jwt/README.md), [`admin-cli`](registry/blocks/admin-cli/README.md) | Casbin roles per tenant, also over a tree of tenants; the project's own tokens and login; a CLI for roles and policies |
+| [`oidc-bff`](registry/blocks/oidc-bff/README.md) | sign-in with an OpenID Connect provider, a session cookie, and no token in the browser |
+| [`pubsub`](registry/blocks/pubsub/README.md) | GraphQL subscriptions across processes: Postgres, Redis or NATS |
+| [`jobs`](registry/blocks/jobs/README.md), [`jobs-admin`](registry/blocks/jobs-admin/README.md) | background tasks on Redis or on NATS JetStream, a worker, and a dashboard |
+| [`outbox`](registry/blocks/outbox/README.md) | domain events written in the transaction of the change and published in order to NATS JetStream |
+| [`tenancy`](registry/blocks/tenancy/README.md) | tenants that a platform manages, the orgs a request may see, entitlements, and the control plane |
+| [`audit`](registry/blocks/audit/README.md) | who changed what, written in the transaction of the change |
+| [`metrics`](registry/blocks/metrics/README.md) | a Prometheus endpoint |
+
+NATS is optional. `jobs` on NATS needs server 2.12 or later with JetStream,
+`outbox` needs JetStream, and `pubsub` works without it.
+
+A project that already runs on ix adopts the newer parts with
+[docs/migrating.md](docs/migrating.md); one that does not use ix yet starts with
+[docs/porting.md](docs/porting.md).
 
 ## Layout
 
@@ -50,8 +76,8 @@ ix doctor            verify toolchain + detect drift
 
 The framework works end-to-end:
 
-- The runtime module (`util`, `metric`, `pubsub`, `auth`, `authz`, `middleware`,
-  `jobs`, `natsx`) builds, vets clean, and passes hermetic tests.
+- The runtime module builds, vets clean, and passes hermetic tests: no test needs
+  a network, and those of NATS and of the sign-in start their own server.
 - `ix init` scaffolds a runnable chi + gqlgen server, and `ix add` vendors blocks
   (rendering templates, applying anchor patches, recording `.ix/baseline/` copies
   for future merges).

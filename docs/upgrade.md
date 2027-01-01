@@ -33,6 +33,19 @@ merged, conflicts = diff3(OURS, BASE, THEIRS)
 - `managed: false` files (e.g. `seed_policy.csv`) are rendered once on `add`
   and never touched again.
 - `once: true` files (e.g. a migration) are skipped if they already exist.
+- An upgrade does not write a `once: true` or `managed: false` file at all, also
+  when the new version of the block is the first that has it. `ix add <block>`
+  writes the files that are missing and leaves every other file as it is. A block
+  that needs such a file says so after the upgrade.
+- A file that is new in the block's version is added. When the project already
+  has a file in that place which ix did not write (it has no copy in
+  `.ix/baseline/`), the upgrade never writes over it: it reports the file as
+  skipped, and you compare the two by hand.
+
+### Changing how the admin signs in
+
+Set `frontend.auth` in `ix.yaml` and run `ix upgrade admin-svelte`;
+[frontend.md](frontend.md#auth) says how the files of the two modes are merged.
 
 ### Why `.ix/baseline/`
 
