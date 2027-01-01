@@ -82,6 +82,7 @@ ix/
 │   ├── natsx/                  #   NATS connection + natstest, a server for tests
 │   ├── events/                 #   domain events: envelope, outbox relay, durable consumers
 │   ├── tenancy/                #   tenants of a platform: rules of a tenant, orgs a request may see, control plane
+│   ├── audit/                  #   audit entries: who changed what, filled from the request
 │   ├── pubsub/                 #   in-proc broker + Postgres NOTIFY, Redis and NATS drivers
 │   ├── metric/                 #   Prometheus helpers + error registry
 │   └── util/                   #   env, sql null helpers, parse, rand, password
@@ -279,6 +280,7 @@ block's `runtime.version` advances.
 | `jobs` | runtime-glue | Background task queue on Redis (Asynq) or NATS JetStream + worker binary; logic in `runtime/jobs`. |
 | `outbox` | runtime-glue | Domain events written in the caller's transaction, relayed to NATS JetStream in order, consumed once; logic in `runtime/events`. |
 | `tenancy` | runtime-glue | Tenants pushed by a platform, the tree of orgs, the orgs a request may see and may change, checks of entitlements, and the control plane that the platform manages them with, on a port of its own; logic in `runtime/tenancy`. |
+| `audit` | runtime-glue | Who changed what, recorded in the caller's transaction and listed by org, actor and entity; a partition for each month, dropped by age; changes of the policies recorded through `authz.Auditor`; logic in `runtime/audit`. |
 | `jobs-admin` | frontend | Optional dashboard to monitor/manage background jobs. |
 | `admin-cli` | infra | user/role/policy management CLI. |
 | `docker` | infra | multi-service Dockerfiles + air hot-reload. |

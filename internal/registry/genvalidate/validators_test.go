@@ -278,13 +278,14 @@ func TestValidate_GenerateAndBuild(t *testing.T) {
 		"internal/outbox/outbox_test.go":        testdataFile(t, "outbox_test.go"),
 		"internal/tenants/tenants_test.go":      testdataFile(t, "tenants_test.go"),
 		"internal/tenants/controlplane_test.go": testdataFile(t, "controlplane_test.go"),
+		"internal/auditlog/auditlog_test.go":    testdataFile(t, "auditlog_test.go"),
 	} {
 		if err := os.WriteFile(filepath.Join(p.root, path), []byte(src), 0o644); err != nil {
 			t.Fatal(err)
 		}
 	}
 	// -mod=mod: natstest needs a server that the project itself does not.
-	if out, err := runTool(p.root, "go", "test", "-mod=mod", "./internal/authz/", "./internal/auth/", "./cmd/admin-cli/", "./internal/pubsub/", "./internal/jobs/", "./internal/jobsadmin/", "./internal/outbox/", "./internal/tenants/", "./internal/api/server/"); err != nil {
+	if out, err := runTool(p.root, "go", "test", "-mod=mod", "./internal/authz/", "./internal/auth/", "./cmd/admin-cli/", "./internal/pubsub/", "./internal/jobs/", "./internal/jobsadmin/", "./internal/outbox/", "./internal/tenants/", "./internal/auditlog/", "./internal/api/server/"); err != nil {
 		t.Errorf("tests failed on the generated project:\n%s", out)
 	}
 }
@@ -300,6 +301,9 @@ func TestValidate_GenerateAndBuild(t *testing.T) {
 //
 // controlplane_test.go: the control plane over the store, as the platform calls it,
 // and its listener.
+//
+// auditlog_test.go: an audit entry follows the transaction, the list in pages, the
+// partitions of the months, and a change of the policies that is recorded.
 func testdataFile(t *testing.T, name string) string {
 	src, err := os.ReadFile(filepath.Join("testdata", name))
 	if err != nil {

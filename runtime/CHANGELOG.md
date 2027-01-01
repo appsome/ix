@@ -5,6 +5,26 @@ differently after an upgrade. Nothing here stops a project from compiling: a
 breaking change bumps the major version. Blocks and the `ix` command have their own
 versions.
 
+## v0.11.0
+
+Who changed what, for an audit log.
+
+### Added
+
+- `audit`: an `Entry` says who did what to which entity, and what changed. `Fill`
+  takes what the entry leaves out from the principal of the request (the actor, whom
+  it acts for, the org) and from the request, and checks it: an entry without an actor
+  is `ErrNoActor`, anything else that is wrong wraps `ErrInvalid`. It cuts the actor,
+  whom it acts for and the entity to 256 bytes, and replaces a NUL and bytes that are
+  no UTF-8, there and in the changes: the database would refuse them. `Diff` says what
+  differs between two states, and `Redact` hides the values that nobody may read, also
+  inside structs and typed maps. The table and the store are those of the `audit` block.
+- `audit`: `CaptureRequest` is the middleware that keeps where a request came from
+  (`RequestInfo`: address, user agent, request id, trace id). The address is that of
+  the peer; `X-Forwarded-For` counts only from `RequestOptions.TrustedProxies`
+  (`ParsePrefixes` reads them from a setting), and an address there may have its port. Mount it before a middleware that
+  rewrites the address, such as `RealIP` of chi.
+
 ## v0.10.0
 
 A service that serves many tenants, and shows a request the rows of its orgs.
