@@ -5,18 +5,28 @@ package server
 import (
 	"context"
 	"net/http"
+	"strings"
 	"time"
 
+	"github.com/99designs/gqlgen/graphql"
 	"github.com/99designs/gqlgen/graphql/handler"
+	"github.com/99designs/gqlgen/graphql/handler/extension"
+	"github.com/99designs/gqlgen/graphql/handler/lru"
+	"github.com/99designs/gqlgen/graphql/handler/transport"
 	"github.com/99designs/gqlgen/graphql/playground"
 	"github.com/go-chi/chi/v5"
 	"github.com/go-chi/chi/v5/middleware"
+	"github.com/vektah/gqlparser/v2/ast"
 
 	"database/sql"
 
 	"{{.Module}}/internal/api/generated"
 	"{{.Module}}/internal/api/resolver"
 )
+
+// requestTimeout is how long a request may take, and a query or a mutation over a
+// WebSocket. A subscription lives as long as its client keeps it.
+const requestTimeout = 60 * time.Second
 
 // Server holds the constructed HTTP handler.
 type Server struct {
@@ -32,7 +42,7 @@ func New(database *sql.DB) *Server {
 	// RealIP, which puts what a header says in the place of the address of the peer.
 	// ix:middleware
 	r.Use(middleware.RealIP, middleware.Recoverer)
-	r.Use(middleware.Timeout(60 * time.Second))
+	r.Use(timeoutExceptWebSockets(requestTimeout))
 
 	r.Get("/health", func(w http.ResponseWriter, _ *http.Request) {
 		w.WriteHeader(http.StatusOK)
@@ -43,9 +53,21 @@ func New(database *sql.DB) *Server {
 	// are in scope) — e.g. jobs-admin mounts its /admin/jobs API there.
 	// ix:routes
 
-	gql := handler.NewDefaultServer(generated.NewExecutableSchema(generated.Config{
+	gql := handler.New(generated.NewExecutableSchema(generated.Config{
 		Resolvers: resolver.New(database),
 	}))
+	// What handler.NewDefaultServer sets up, with a ping on the WebSocket: a proxy in
+	// front (an ingress, a load balancer) closes a socket that carries nothing for a
+	// minute, and a client that does not answer the ping is gone.
+	gql.AddTransport(transport.Websocket{KeepAlivePingInterval: 10 * time.Second, PingPongInterval: 10 * time.Second})
+	gql.AddTransport(transport.Options{})
+	gql.AddTransport(transport.GET{})
+	gql.AddTransport(transport.POST{})
+	gql.AddTransport(transport.MultipartForm{})
+	gql.SetQueryCache(lru.New[*ast.QueryDocument](1000))
+	gql.Use(extension.Introspection{})
+	gql.Use(extension.AutomaticPersistedQuery{Cache: lru.New[string](100)})
+	gql.AroundResponses(deadlineExceptSubscriptions(requestTimeout))
 	// Blocks wrap the GraphQL endpoint at the anchor below, e.g. oidc-bff with the
 	// session of the caller.
 	var query http.Handler = gql
@@ -55,6 +77,35 @@ func New(database *sql.DB) *Server {
 	r.Get("/", playground.Handler("{{.Module}}", "/query"))
 
 	return &Server{handler: r}
+}
+
+// timeoutExceptWebSockets ends a request after d, but not a WebSocket: a GraphQL
+// subscription lives as long as its client keeps it open. A query or a mutation
+// over the socket gets its deadline from deadlineExceptSubscriptions.
+func timeoutExceptWebSockets(d time.Duration) func(http.Handler) http.Handler {
+	return func(next http.Handler) http.Handler {
+		timed := middleware.Timeout(d)(next)
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Method == http.MethodGet && strings.EqualFold(r.Header.Get("Upgrade"), "websocket") {
+				next.ServeHTTP(w, r)
+				return
+			}
+			timed.ServeHTTP(w, r)
+		})
+	}
+}
+
+// deadlineExceptSubscriptions gives every operation but a subscription d to answer,
+// also one that comes over a WebSocket, whose context has no deadline.
+func deadlineExceptSubscriptions(d time.Duration) graphql.ResponseMiddleware {
+	return func(ctx context.Context, next graphql.ResponseHandler) *graphql.Response {
+		if op := graphql.GetOperationContext(ctx).Operation; op != nil && op.Operation == ast.Subscription {
+			return next(ctx)
+		}
+		ctx, cancel := context.WithTimeout(ctx, d)
+		defer cancel()
+		return next(ctx)
+	}
 }
 
 // Start serves on port until ctx is cancelled, then shuts down gracefully.

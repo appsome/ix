@@ -275,6 +275,7 @@ func TestValidate_GenerateAndBuild(t *testing.T) {
 		"internal/jobs/backend_test.go":         jobsTest,
 		"internal/jobsadmin/api_test.go":        jobsAdminTest,
 		"internal/api/server/jobs_test.go":      jobsClosedTest,
+		"internal/api/server/timeout_test.go":   timeoutTest,
 		"internal/outbox/outbox_test.go":        testdataFile(t, "outbox_test.go"),
 		"internal/tenants/tenants_test.go":      testdataFile(t, "tenants_test.go"),
 		"internal/tenants/controlplane_test.go": testdataFile(t, "controlplane_test.go"),
@@ -574,6 +575,67 @@ func TestAPI(t *testing.T) {
 	Closed(MustHandler()).ServeHTTP(w, httptest.NewRequest("GET", "/queues", nil))
 	if w.Code != http.StatusForbidden || !strings.Contains(w.Body.String(), "jobsadmin.Closed") {
 		t.Errorf("Closed: %d %s", w.Code, w.Body)
+	}
+}
+`
+
+// A request ends after the timeout of the server, a WebSocket does not: a GraphQL
+// subscription lives as long as its client keeps it. A query or a mutation over the
+// socket gets a deadline of its own.
+const timeoutTest = `package server
+
+import (
+	"context"
+	"net/http"
+	"net/http/httptest"
+	"testing"
+	"time"
+
+	"github.com/99designs/gqlgen/graphql"
+	"github.com/vektah/gqlparser/v2/ast"
+)
+
+func TestTimeoutSparesWebSockets(t *testing.T) {
+	handler := timeoutExceptWebSockets(20 * time.Millisecond)(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case <-r.Context().Done():
+		case <-time.After(300 * time.Millisecond):
+			w.WriteHeader(http.StatusTeapot) // still there after the timeout
+		}
+	}))
+	for _, tc := range []struct {
+		name, method, upgrade string
+		status                int
+	}{
+		{"a query", "POST", "", http.StatusGatewayTimeout},
+		{"a WebSocket", "GET", "websocket", http.StatusTeapot},
+		{"the header of a WebSocket on a POST", "POST", "websocket", http.StatusGatewayTimeout},
+	} {
+		req := httptest.NewRequest(tc.method, "/query", nil)
+		if tc.upgrade != "" {
+			req.Header.Set("Upgrade", tc.upgrade)
+		}
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+		if rec.Code != tc.status {
+			t.Errorf("%s: %d, want %d", tc.name, rec.Code, tc.status)
+		}
+	}
+}
+
+func TestDeadlineExceptSubscriptions(t *testing.T) {
+	deadline := deadlineExceptSubscriptions(time.Minute)
+	for _, tc := range []struct {
+		kind ast.Operation
+		want bool
+	}{{ast.Query, true}, {ast.Mutation, true}, {ast.Subscription, false}} {
+		ctx := graphql.WithOperationContext(context.Background(), &graphql.OperationContext{Operation: &ast.OperationDefinition{Operation: tc.kind}})
+		deadline(ctx, func(ctx context.Context) *graphql.Response {
+			if _, has := ctx.Deadline(); has != tc.want {
+				t.Errorf("%s: a deadline is %v, want %v", tc.kind, has, tc.want)
+			}
+			return nil
+		})
 	}
 }
 `

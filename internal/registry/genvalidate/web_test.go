@@ -6,7 +6,6 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"regexp"
 	"strings"
 	"testing"
 
@@ -43,10 +42,6 @@ func TestAdminInBothModes(t *testing.T) {
 		})
 	}
 }
-
-// Known: svelte-check does not find the route types that Houdini makes for the
-// pages of the entity block.
-var entityPages = regexp.MustCompile(`"src/routes/\(admin\)/products/`)
 
 func buildWeb(t *testing.T, root, web, mode string) {
 	t.Helper()
@@ -86,7 +81,7 @@ func buildWeb(t *testing.T, root, web, mode string) {
 
 	out, _ := runWeb(web, "npx", "svelte-check", "--tsconfig", "./tsconfig.json", "--output", "machine")
 	for _, line := range strings.Split(out, "\n") {
-		if strings.Contains(line, " ERROR ") && !entityPages.MatchString(line) {
+		if strings.Contains(line, " ERROR ") {
 			t.Errorf("svelte-check: %s", line)
 		}
 	}
