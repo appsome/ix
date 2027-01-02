@@ -2,7 +2,7 @@
   "version": "0.7.0",
   "blocks": [
     { "name": "core-schema",    "version": "0.2.0", "category": "codegen",      "summary": "Schema-first pipeline: schema.sql + sqlc.yaml + atlas.hcl + generate scripts." },
-    { "name": "graphql-server", "version": "0.3.2", "category": "codegen",      "summary": "chi HTTP server + gqlgen scaffold + connection/filter/pagination helpers." },
+    { "name": "graphql-server", "version": "0.3.3", "category": "codegen",      "summary": "chi HTTP server + gqlgen scaffold + connection/filter/pagination helpers." },
     { "name": "entity",         "version": "0.3.0", "category": "generator",    "summary": "Scaffold a full vertical slice (queries + repo + graphqls + resolver [+ frontend]); --tenant keeps it within the orgs of a request." },
     { "name": "authz",          "version": "0.2.0", "category": "runtime-glue", "summary": "Casbin RBAC-with-domains authorization wired into chi + gqlgen." },
     { "name": "auth-jwt",       "version": "0.2.0", "category": "runtime-glue", "summary": "JWT issue/validate + claims, login flow, auth middleware." },
@@ -19,7 +19,7 @@
     { "name": "helm",           "version": "0.4.0", "category": "infra",        "summary": "Helm chart: api Deployment/Service/Ingress/HPA, migrations hook, optional jobs worker." },
     { "name": "ci-github",      "version": "0.1.0", "category": "infra",        "summary": "GitHub Actions: lint/test/build/security/deploy." },
     { "name": "ci-gitlab",      "version": "0.1.0", "category": "infra",        "summary": "GitLab CI: lint/test/build/security/deploy + pre-commit." },
-    { "name": "admin-svelte",   "version": "0.2.0", "category": "frontend",     "summary": "SvelteKit + shadcn-svelte + Houdini admin shell with generated CRUD." },
+    { "name": "admin-svelte",   "version": "0.2.1", "category": "frontend",     "summary": "SvelteKit + shadcn-svelte + Houdini admin shell with generated CRUD." },
     { "name": "jobs-admin",     "version": "0.2.1", "category": "frontend",     "summary": "Optional admin dashboard to monitor/manage background jobs (queue stats, retry/archive/delete)." }
   ]
 }

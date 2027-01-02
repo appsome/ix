@@ -5,6 +5,7 @@ package server
 import (
 	"context"
 	"net/http"
+	"strings"
 	"time"
 
 	"github.com/99designs/gqlgen/graphql/handler"
@@ -32,7 +33,7 @@ func New(database *sql.DB) *Server {
 	// RealIP, which puts what a header says in the place of the address of the peer.
 	// ix:middleware
 	r.Use(middleware.RealIP, middleware.Recoverer)
-	r.Use(middleware.Timeout(60 * time.Second))
+	r.Use(timeoutExceptWebSockets(60 * time.Second))
 
 	r.Get("/health", func(w http.ResponseWriter, _ *http.Request) {
 		w.WriteHeader(http.StatusOK)
@@ -55,6 +56,21 @@ func New(database *sql.DB) *Server {
 	r.Get("/", playground.Handler("{{.Module}}", "/query"))
 
 	return &Server{handler: r}
+}
+
+// timeoutExceptWebSockets ends a request after d, but not a WebSocket: a GraphQL
+// subscription lives as long as its client keeps it open.
+func timeoutExceptWebSockets(d time.Duration) func(http.Handler) http.Handler {
+	return func(next http.Handler) http.Handler {
+		timed := middleware.Timeout(d)(next)
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Method == http.MethodGet && strings.EqualFold(r.Header.Get("Upgrade"), "websocket") {
+				next.ServeHTTP(w, r)
+				return
+			}
+			timed.ServeHTTP(w, r)
+		})
+	}
 }
 
 // Start serves on port until ctx is cancelled, then shuts down gracefully.
