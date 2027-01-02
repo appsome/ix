@@ -580,14 +580,19 @@ func TestAPI(t *testing.T) {
 `
 
 // A request ends after the timeout of the server, a WebSocket does not: a GraphQL
-// subscription lives as long as its client keeps it.
+// subscription lives as long as its client keeps it. A query or a mutation over the
+// socket gets a deadline of its own.
 const timeoutTest = `package server
 
 import (
+	"context"
 	"net/http"
 	"net/http/httptest"
 	"testing"
 	"time"
+
+	"github.com/99designs/gqlgen/graphql"
+	"github.com/vektah/gqlparser/v2/ast"
 )
 
 func TestTimeoutSparesWebSockets(t *testing.T) {
@@ -615,6 +620,22 @@ func TestTimeoutSparesWebSockets(t *testing.T) {
 		if rec.Code != tc.status {
 			t.Errorf("%s: %d, want %d", tc.name, rec.Code, tc.status)
 		}
+	}
+}
+
+func TestDeadlineExceptSubscriptions(t *testing.T) {
+	deadline := deadlineExceptSubscriptions(time.Minute)
+	for _, tc := range []struct {
+		kind ast.Operation
+		want bool
+	}{{ast.Query, true}, {ast.Mutation, true}, {ast.Subscription, false}} {
+		ctx := graphql.WithOperationContext(context.Background(), &graphql.OperationContext{Operation: &ast.OperationDefinition{Operation: tc.kind}})
+		deadline(ctx, func(ctx context.Context) *graphql.Response {
+			if _, has := ctx.Deadline(); has != tc.want {
+				t.Errorf("%s: a deadline is %v, want %v", tc.kind, has, tc.want)
+			}
+			return nil
+		})
 	}
 }
 `
